@@ -5,6 +5,7 @@
 #include "base/File.h"
 #include "base/FileWatcher.h"
 #include "base/Win.h"
+#include "base/DirScan.h"
 
 // must be last due to assert() over-write
 #include "base/tests/UtAssert.h"
@@ -18,6 +19,20 @@ static void HomeDirTest() {
 #endif
 }
 
+// local debug helper, kept from the localsend branch
+void TestDirIter() {
+    Str st = ("E:\\temp\\报销");
+    // Str st = ("E:\\temp\\t1");
+    printf("path exists: %d\n", dir::Exists(st));
+    auto dr = DirIter{st};
+    // dr.includeDirs = false;
+    // dr.includeFiles = true;
+    dr.recurse = true;
+
+    for (DirIterEntry* de : dr) {
+        printf("filepath: %s\n", de->filePath.s);
+    }
+}
 void FileUtilTest() {
     HomeDirTest();
     FILETIME epoch = FileTimeFromU64(kFileTimeUnixEpoch);
@@ -162,6 +177,10 @@ void FileUtilTest() {
         Str p = StrL("C:\\foo\\prince of persia technical doc.pdf");
         TempStr norm = path::NormalizeTemp(p);
         utassert(str::EqI(norm, p));
+    }
+    {
+        printf("Test TestDirIter\n--------------------\n");
+        TestDirIter();
     }
     {
         // a UNC path is \\?\UNC\server\share when extended, not \\?\\\server\share
