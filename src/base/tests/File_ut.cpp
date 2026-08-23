@@ -21,7 +21,7 @@ static void HomeDirTest() {
 
 // local debug helper, kept from the localsend branch
 void TestDirIter() {
-    Str st = ("E:\\temp\\报销");
+    Str st = StrL("E:\\temp\\报销");
     // Str st = ("E:\\temp\\t1");
     printf("path exists: %d\n", dir::Exists(st));
     auto dr = DirIter{st};
