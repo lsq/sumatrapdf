@@ -1,5 +1,7 @@
 /* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: Simplified BSD (see COPYING.BSD) */
+#ifndef _WIN_UTIL_H
+#define _WIN_UTIL_H
 
 #if OS_WIN
 constexpr UINT DRAGQUERY_NUMFILES = 0xFFFFFFFF;
@@ -452,3 +454,4 @@ inline ULONG ComRelease(AtomicInt* refCount, F del) {
 TempStr GetPeBuildIdTemp(Str path);
 
 #endif // OS_WIN
+#endif

@@ -360,3 +360,4 @@ TempStr GetSumatraDataDirTemp();
 TempStr GetSumatraBuildSpecificDirTemp();
 
 extern Kind kNotifTemporaryFile;
+void ExpandFilesAndFolders(const StrVec& filesAndFolders, StrVec& result);
