@@ -112,6 +112,7 @@ void UpdateTempFileTests();
 void ExifTest();
 void GuessFileTypeTest();
 void JsonTest();
+void TestLocalSend();
 void RefHoverTest();
 void SettingsUtilTest();
 void SquareTreeTest();
@@ -1337,6 +1338,7 @@ int RunAppUnitTests(bool forAi) {
     ExifTest();
     GuessFileTypeTest();
     JsonTest();
+    TestLocalSend();
     RefHoverTest();
     SettingsUtilTest();
     SquareTreeTest();

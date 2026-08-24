@@ -20,7 +20,7 @@ static void HomeDirTest() {
 }
 
 // local debug helper, kept from the localsend branch
-void TestDirIter() {
+void TestiDirIter() {
     Str st = StrL("E:\\temp\\报销");
     // Str st = ("E:\\temp\\t1");
     printf("path exists: %d\n", dir::Exists(st));
@@ -180,7 +180,7 @@ void FileUtilTest() {
     }
     {
         printf("Test TestDirIter\n--------------------\n");
-        TestDirIter();
+        TestiDirIter();
     }
     {
         // a UNC path is \\?\UNC\server\share when extended, not \\?\\\server\share
