@@ -226,4 +226,35 @@ bool StrToInt::Get(Str key, int* valOut) const {
     return true;
 }
 
+// --- Iteration support (localsend addition, adapted to MapSlot) ---
+
+// Iterator is a nested class, so it can reach StrToInt's private slots/nSlots.
+int StrToInt::Iterator::NextOccupied(const StrToInt* d, int idx) {
+    while (idx < d->nSlots && d->slots[idx].keyOff == 0) {
+        idx++;
+    }
+    return idx;
+}
+
+StrToInt::Iterator StrToInt::begin() const {
+    int first = Iterator::NextOccupied(this, 0);
+    return Iterator(this, first < nSlots ? first : -1);
+}
+
+StrIntEntry StrToInt::Iterator::operator*() const {
+    const MapSlot& s = dict->slots[slotIdx];
+    u32 n = 0;
+    const u8* p = VarintDecode((const u8*)dict->keys + s.keyOff, &n);
+    return StrIntEntry{Str((const char*)p, (int)n), s.val};
+}
+
+StrToInt::Iterator& StrToInt::Iterator::operator++() {
+    if (slotIdx < 0) {
+        return *this;
+    }
+    int next = NextOccupied(dict, slotIdx + 1);
+    slotIdx = next < dict->nSlots ? next : -1;
+    return *this;
+}
+
 } // namespace dict

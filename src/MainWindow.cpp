@@ -150,6 +150,7 @@ MainWindow::~MainWindow() {
     DeleteSidebarPanel(favoritesTabPanel);
     sidebarTop = sidebarMiddle = sidebarBottom = favoritesTabPanel = nullptr;
     HomePageDestroySearch(this);
+    HomeTransferFreeOnWindowDestroy(this);
     HomePageDestroyChrome(this);
 
     OverlayScrollbarDestroy(overlayScrollV);

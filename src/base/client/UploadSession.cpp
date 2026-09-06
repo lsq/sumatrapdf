@@ -49,7 +49,7 @@ struct UploadWorkerCtx {
     int chunkSize;
     UploadProgress* uprogress;
     Vec<UploadTask>* uts;
-    dict::MapStrToInt* tasksSet;
+    dict::StrToInt* tasksSet;
 };
 
 static void UploadWorkerThread(UploadWorkerCtx* t) {
@@ -232,9 +232,9 @@ SendReport UploadSession::Send(Str host, int port, int workerCount, int chunkSiz
     // }
 
     Vec<UploadTask> tasks;
-    dict::MapStrToInt tsSet;
+    dict::StrToInt tsSet;
     StrVec filePaths;
-    // dict::MapStrToInt tasksSet;
+    // dict::StrToInt tasksSet;
     // for (const auto& it : *files) {
     for (int i = 0, j = 0; i < len(*files); i++) {
         Str it = files->At(i);
@@ -307,7 +307,7 @@ SendReport UploadSession::Send(Str host, int port, int workerCount, int chunkSiz
     for (int i = 0; i < n; i++) {
         queue->append(filePaths.At(i));
     }
-    if (!queue->IsFinished()) {
+    if (!queue->isFinished) {
         queue->MarkFinished();
     }
 

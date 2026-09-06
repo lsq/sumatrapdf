@@ -5,6 +5,12 @@ namespace dict {
 
 struct MapSlot;
 
+// value returned by dereferencing StrToInt::Iterator
+struct StrIntEntry {
+    Str key;
+    int val;
+};
+
 // the initial capacity (in entries) when none is given; the table grows as needed
 constexpr int kDictDefaultInitialSize = 64;
 
@@ -22,6 +28,28 @@ class StrToInt {
 
     bool Remove(Str key, int* removedValOut);
     bool Get(Str key, int* valOut) const;
+
+    // --- iteration support (adapted to the upstream MapSlot layout) ---
+    class Iterator {
+      public:
+        Iterator() = default; // sentinel / end()
+        StrIntEntry operator*() const; // implemented in Dict.cpp (needs MapSlot layout)
+        Iterator& operator++();        // implemented in Dict.cpp
+
+        bool operator!=(const Iterator& other) const { return slotIdx != other.slotIdx; }
+        bool operator==(const Iterator& other) const { return slotIdx == other.slotIdx; }
+
+      private:
+        friend class StrToInt;
+        Iterator(const StrToInt* d, int idx) : dict(d), slotIdx(idx) {}
+        // advances idx to the next occupied slot, or d->nSlots for end
+        static int NextOccupied(const StrToInt* d, int idx);
+        const StrToInt* dict = nullptr;
+        int slotIdx = -1; // -1 == end()
+    };
+
+    Iterator begin() const;
+    Iterator end() const { return Iterator(); }
 
   private:
     MapSlot* slots = nullptr;

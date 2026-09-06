@@ -112,6 +112,7 @@ void UpdateTempFileTests();
 void ExifTest();
 void GuessFileTypeTest();
 void JsonTest();
+void TestIpInfo();
 void TestLocalSend();
 void RefHoverTest();
 void SettingsUtilTest();
@@ -1338,6 +1339,7 @@ int RunAppUnitTests(bool forAi) {
     ExifTest();
     GuessFileTypeTest();
     JsonTest();
+    TestIpInfo();
     TestLocalSend();
     RefHoverTest();
     SettingsUtilTest();
