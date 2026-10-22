@@ -25,6 +25,9 @@ void ShowOcrLanguageDialog(MainWindow* win);
 void ShowOcrEngineDialog(MainWindow* win);
 void ShowOcrLanguageSetup(MainWindow* win, Str language);
 void ShowChangeScrollbarDialog(MainWindow* win);
+void ShowDownloadProgressDialog(MainWindow* win, StrVec& paths);
+void CloseDownloadProgressDialog();
+bool IsDownloadProgressDialogVisible();
 void ShowChangeThemeDialog(MainWindow* win);
 void ShowSetDocumentColorsFollowThemeDialog(MainWindow* win);
 
