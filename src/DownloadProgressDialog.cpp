@@ -43,6 +43,8 @@
 constexpr int kDlDlgDx = 400;
 static const UINT_PTR kCopyDoneTimerId = 1001;
 static const UINT kCopyDoneMs = 3000;
+// Color colWinBg = MkRgb(0xED, 0xED, 0xED);
+static const Color colWinBg = MkRgb(0xE0, 0xE0, 0xE0);
 
 // ---------------------------------------------------------------------------
 // data
@@ -349,7 +351,6 @@ struct DownloadProgressWnd : WindowBase {
     VirtText* sizeLabel = nullptr;
     VirtText* etaLabel = nullptr;
 
-    TempRenameGuard* renameGuard = nullptr;
     DownloadProgressData data{}; // last value delivered by the source
     DlCircleState circleState = DlCircleState::Idle;
     int animPhase = 0;
@@ -380,36 +381,119 @@ struct DownloadProgressWnd : WindowBase {
 
 static DownloadProgressWnd* gDownloadWnd = nullptr;
 static std::atomic<bool> gDlPolling{false}; // 轮询线程存活标志
+                                               //
+// template <typename T>
+// static void PostToDlWnd(DownloadProgressWnd* wnd, T payload, void(*fn)(DownloadProgressWnd*, const T&)) {
+//     struct Msg {
+//         DownloadProgressWnd* wnd;
+//         T payload;
+//         void (*fn)(DownloadProgressWnd*, const T&);
+//     };
+//     auto *m = new Msg{wnd, std::move(payload), fn};
+//     auto f = MkFunc0<Msg>(
+//         [](Msg* m) {
+//             if (gDownloadWnd && gDownloadWnd == m->wnd) {
+//                 m->fn(m->wnd, m->payload);
+//             }
+//             delete m;
+//         }, m
+//             );
+//     uitask::Post(f, "DlPost");
+// }
 
+// [已停用] 轮询方案：dashbeam_ffi ABI v1 新增 dashbeam_send_stop_ex(handle, int64_t*)，
+// 在同一把锁内摘除会话并读取完成数，返回的是终值，不再需要后台轮询线程。
+// 保留代码以便回退到旧 dll（无 stop_ex 导出时仍可启用本路径）。
+//
 // runs on the ui thread: 写入最新已完成数并刷新副标题
-struct DlPeersMsg {
-    DownloadProgressWnd* wnd = nullptr;
-    i64 completed = 0;
-};
+// struct DlPeersMsg {
+//     DownloadProgressWnd* wnd = nullptr;
+//     i64 completed = 0;
+// };
+//
+// static void DlDeliverPeers(DlPeersMsg* msg) {
+//     DownloadProgressWnd* wnd = msg->wnd;
+//     // 窗口已销毁/已换 → 丢弃（和 DlDeliverSample 同一套防护）
+//     if (gDownloadWnd == wnd && !wnd->stopped.load() && msg->completed >= 0) {
+//         if (wnd->connectedPeers != (int)msg->completed) {
+//             wnd->connectedPeers = (int)msg->completed; // 权威完成数覆盖显示
+//             wnd->RefreshSubtitle();
+//         }
+//     }
+//     delete msg;
+// }
 
-static void DlDeliverPeers(DlPeersMsg* msg) {
-    DownloadProgressWnd* wnd = msg->wnd;
-    // 窗口已销毁/已换 → 丢弃（和 DlDeliverSample 同一套防护）
-    if (gDownloadWnd == wnd && !wnd->stopped.load() && msg->completed >= 0) {
-        if (wnd->connectedPeers != (int)msg->completed) {
-            wnd->connectedPeers = (int)msg->completed; // 权威完成数覆盖显示
-            wnd->RefreshSubtitle();
-        }
-    }
-    delete msg;
-}
+// 重命名守卫独立于窗口存活：stop 是异步的，回调时窗口可能已销毁
+// （ClearDownloadWnd 已置空 gDownloadWnd），但文件名仍必须还原。
+static TempRenameGuard* gRenameGuard = nullptr;
 
 static void ReversFileName() {
-    if (gDownloadWnd && gDownloadWnd->renameGuard) {
-        delete gDownloadWnd->renameGuard; // ~TempRenameGuard() 在这里还原
-        gDownloadWnd->renameGuard = nullptr;
+    if (gRenameGuard) {
+        delete gRenameGuard; // ~TempRenameGuard() 在这里还原
+        gRenameGuard = nullptr;
     }
 }
 
 static void ClearDownloadWnd() {
     gDlPolling = false; // 让轮询线程在下一拍退出
-    ReversFileName();
+    // 注意：这里不能直接 ReversFileName()。dll 侧以零拷贝方式引用磁盘原文件
+    // （ImportMode::TryReference），而 stop 是异步的 —— 若此时还原文件名，
+    // 正在传输的对端会读不到文件。还原统一交给 DlOnStopDone。
     gDownloadWnd = nullptr;
+}
+
+// --- 异步停止 -------------------------------------------------------------
+//
+// 为什么必须异步：dashbeam_send_stop 会阻塞至多 ~2 秒（router shutdown 超时），
+// 在 UI 线程上调用会卡住消息泵。
+//
+// 为什么回调里才能还原文件名：dll 侧以零拷贝方式引用磁盘原文件
+// （ImportMode::TryReference），stop 完成前把 x.pdf 改回 x 会让正在传输的
+// 对端读不到文件而中断。
+static void DlOnStopDone(i32 rc, i64 peers) {
+    if (rc != 0) {
+        logf("(SendMe)DlOnStopDone: stop failed rc=%d\n", (int)rc);
+    }
+    // 此刻 stop 已完成，dll 不再访问磁盘文件，可以安全还原。
+    // gDownloadWnd 可能已被 ClearDownloadWnd 置空（窗口先一步销毁），需判空。
+    ReversFileName();
+    DownloadProgressWnd* wnd = gDownloadWnd;
+    if (!wnd) {
+        return;
+    }
+    if (peers >= 0 && wnd->connectedPeers != (int)peers) {
+        wnd->connectedPeers = (int)peers;
+    }
+    wnd->RefreshSubtitle();
+    wnd->ScheduleDelete(); // 幂等：已排程则忽略
+}
+
+// 在 UI 线程发起异步停止；完成后（UI 线程）还原文件名并销毁窗口。
+static void DlStopAndCloseAsync() {
+    DownloadProgressWnd* wnd = gDownloadWnd;
+    if (!wnd) {
+        return;
+    }
+    gDlPolling = false;
+    wnd->stopped = true; // 停掉动画/进度刷新，避免与销毁竞争
+    DashbeamSendStopAsync(DlOnStopDone);
+}
+
+// “停止”按钮的回调：还原文件名，但保留窗口（不销毁）。
+static void DlOnStopKeepWnd(i32 rc, i64 peers) {
+    if (rc != 0) {
+        logf("(SendMe)DlOnStopKeepWnd: stop failed rc=%d\n", (int)rc);
+    }
+    ReversFileName(); // stop 已完成，dll 不再访问磁盘文件
+    // 窗口可能已先销毁（OnDestroy 路径），需判空。
+    DownloadProgressWnd* wnd = gDownloadWnd;
+    if (!wnd) {
+        return;
+    }
+    if (peers >= 0 && wnd->connectedPeers != (int)peers) {
+        wnd->connectedPeers = (int)peers; // 权威终值覆盖显示
+        wnd->RefreshSubtitle();           // 副标题不由 RefreshLabels() 更新
+    }
 }
 
 constexpr int kDlDlgMinDy = 340; // 最小高度，保证各区块不被压没
@@ -595,9 +679,8 @@ void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
         return;
     }
     stopped = true;
-    gDlPolling = false; // 让轮询线程在下一拍退出
-    DashbeamSendStop();
-    ReversFileName();
+    gDlPolling = false; // 让轮询线程在下一拍退出（轮询路径已停用，保留标志）
+    // 立刻给出“已停止”反馈（UI 不等 stop）。
     if (circle) {
         circle->state = DlCircleState::Done;
     }
@@ -607,12 +690,17 @@ void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
     }
     RefreshLabels();
     HwndInvalidate(hwnd);
+
+    // 异步 stop（最多 ~2s）：不能阻塞 UI 线程，也不能在 stop 完成前还原文件名
+    // （dll 零拷贝引用原文件）。回调里拿终值 + 还原文件名，窗口保留。
+    DashbeamSendStopAsync(DlOnStopKeepWnd);
 }
 
 void DownloadProgressWnd::OnProgressData(const DownloadProgressData& d) {
     if (stopped.load()) {
         return;
     }
+    if (d.total <=0) return;
     data = d;
     bool done = (d.total > 0 && d.bytes >= d.total);
     if (circle) {
@@ -647,7 +735,7 @@ void DownloadProgressWnd::RefreshLabels() {
         i64 secs = (i64)((data.total - data.bytes) / data.speed);
         etaLabel->SetText(fmt(Tr("约 %d 秒").s, secs));
     }
-    DoLayout(HwndClientRect(hwnd).Size());
+    // DoLayout(HwndClientRect(hwnd).Size());
     HwndInvalidate(hwnd);
 }
 
@@ -658,18 +746,17 @@ void DownloadProgressWnd::RefreshSubtitle() {
     // 例：已连接 2 个 · 已完成 1 个
     TempStr s = str::FormatTemp("已连接 %d 个 · 已完成 %d 个", activeConns, connectedPeers);
     subtitleLabel->SetText(Str(s)); // 运行时变量用 Str(...)，不要 StrL
-    DoLayout(HwndClientRect(hwnd).Size());
+    // DoLayout(HwndClientRect(hwnd).Size());
     HwndInvalidate(hwnd);
 }
 
 static void OnCloseClicked(VirtMouseEvent*);
+
 bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     win = mainWin;
     Color colTxt = ThemeWindowTextColor();
     Color colBg = ThemeWindowControlBackgroundColor();
     Color colMuted = ThemeWindowTextDisabledColor();
-    // Color colWinBg = MkRgb(0xED, 0xED, 0xED);
-    Color colWinBg = MkRgb(0xE0, 0xE0, 0xE0);
     PlatformFont* fontText = DlgUiFont(kToolDlgTextFontPx);
     PlatformFont* fontMeta = DlgUiFont(kToolDlgMetaFontPx);
     SetFont(fontText);
@@ -821,6 +908,7 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     copyIcon->onClick = MkMethod1<DownloadProgressWnd, VirtMouseEvent*, &DownloadProgressWnd::OnCopyClicked>(this);
     onTimer = MkMethod1<DownloadProgressWnd, WindowBase::TimerEvent*, &DownloadProgressWnd::OnTimer>(this);
     hintBox->AddChild(copyIcon);
+    hintBox->AddChild(new Spacer(DpiScale(6), 0)); // 点和文字之间留点间距
 
     auto* hintCopy = NewVirtText(
         {.s = Tr("将此票据发送给想要接收您文件的人"), .font = fontMeta, .textColor = colMuted, .isRtl = isRtl});
@@ -828,7 +916,6 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     // hintRow->HAlign = AlignCenter;
     hintBox->AddChild(hintCopy);
     panelBox->AddChild(new Padding(hintBox, DpiScaledInsets(2, kToolDlgPadDx)));
-    head->AddChild(new Spacer(DpiScale(6), 0)); // 点和文字之间留点间距
 
     // "传输进度" left, percent right
     HBox* progHead = NewDlgRow();
@@ -978,24 +1065,27 @@ static void CleanUI(bool failed = false) {
     return;
 }
 
+// [已停用] 轮询方案：改用 dashbeam_send_stop_ex 的原子终值（见 DlPeersMsg 处说明）。
+// 保留代码以便回退到旧 dll。
+//
 // runs on a background thread via RunAsync
-static void DlPollPeersAsync(DownloadProgressWnd* wnd) {
-    while (gDlPolling.load()) {
-        if (wnd->stopped.load()) {
-            break;
-        }
-        i64 completed = DashbeamSendCompletedPeers(); // DashbeamSend.cpp 的薄封装
-        auto* msg = new DlPeersMsg{wnd, completed};
-        uitask::Post(MkFunc0<DlPeersMsg>(DlDeliverPeers, msg), nullptr);
-        ::Sleep(500); // 轮询间隔，观感/开销折中
-    }
-}
+// static void DlPollPeersAsync(DownloadProgressWnd* wnd) {
+//     while (gDlPolling.load()) {
+//         // if (wnd->stopped.load()) {
+//         //     break;
+//         // }
+//         i64 completed = DashbeamSendCompletedPeers(); // DashbeamSend.cpp 的薄封装
+//         auto* msg = new DlPeersMsg{wnd, completed};
+//         uitask::Post(MkFunc0<DlPeersMsg>(DlDeliverPeers, msg), nullptr);
+//         ::Sleep(500); // 轮询间隔，观感/开销折中
+//     }
+// }
 
 // called on the UI thread by DashbeamSend.cpp for every dll event
 void DownloadProgressNotifyEvent(Str event, Str payload) {
-    // if (!gDownloadWnd) {
-    //     return;
-    // }
+    if (!gDownloadWnd) {
+        return;
+    }
     const char* p = payload.s ? payload.s : "";
     if (str::Eq(event, StrL("share-ready"))) {
         // payload: {"handle","ticket","hash","size","entry_type"}
@@ -1019,6 +1109,9 @@ void DownloadProgressNotifyEvent(Str event, Str payload) {
         }
     } else if (str::Eq(event, StrL("share-error"))) {
         logf("(SendMe)[share-error] 启动分享失败: %s\n", Str(p));
+        // 新 ABI：share-error 时 dll 侧已摘除句柄，本地句柄同步失效，
+        // 否则后续 DashbeamSendStop 会拿到 DASHBEAM_ERR_UNKNOWN_HANDLE。
+        DashbeamSendForgetHandle();
     } else if (str::Eq(event, StrL("share-peer-connected"))) {
         // ++gDownloadWnd->connectedPeers;
         logf("(SendMe)[peer] 新对端连接 (累计 %d): %s\n", gDownloadWnd->connectedPeers, Str(p));
@@ -1065,26 +1158,24 @@ void DownloadProgressNotifyEvent(Str event, Str payload) {
 }
 
 static void OnCloseClicked(VirtMouseEvent*) {
-    if (gDownloadWnd) {
-        DashbeamSendStop();
-        ReversFileName();
-        gDownloadWnd->ScheduleDelete();
-    }
+    // 异步 stop：避免 UI 线程卡 ~2s；回调里还原文件名并销毁窗口。
+    DlStopAndCloseAsync();
 }
 
 static void OnClose(WindowBase::CloseEvent* /*ev*/) {
-    if (gDownloadWnd) {
-        DashbeamSendStop();
-        ReversFileName();
-        gDownloadWnd->ScheduleDelete();
-    }
+    // 异步 stop：避免 UI 线程卡 ~2s；回调里还原文件名并销毁窗口。
+    DlStopAndCloseAsync();
 }
 
 static void OnDestroy(WindowBase::DestroyEvent* /*ev*/) {
     if (gDownloadWnd) {
-        DashbeamSendStop();
-        ReversFileName();
-        gDownloadWnd->ScheduleDelete();
+        gDlPolling = false;
+        KillTimer(gDownloadWnd->hwnd, kCopyDoneTimerId);
+        // 窗口已在销毁流程中：不能阻塞，也不能在 stop 完成前还原文件名
+        // （dll 零拷贝引用原文件）。只发起异步 stop，文件还原交给
+        // ClearDownloadWnd（onBeforeDelete）之后的 DlOnStopDone。
+        gDownloadWnd->stopped = true;
+        DashbeamSendStopAsync(DlOnStopDone);
     }
 }
 
@@ -1093,10 +1184,9 @@ bool IsDownloadProgressDialogVisible() {
 }
 
 void CloseDownloadProgressDialog() {
-    ReversFileName();
-    if (gDownloadWnd) {
-        gDownloadWnd->ScheduleDelete();
-    }
+    // 同样走异步 stop：直接 ReversFileName() 会在 stop 完成前还原文件名，
+    // 中断 dll 侧的零拷贝传输。
+    DlStopAndCloseAsync();
 }
 
 static void OnDlWndProc(WindowBase::WndProcEvent* ev) {
@@ -1139,18 +1229,22 @@ void ShowDownloadProgressDialog(MainWindow* win, StrVec& paths) {
         // 可弹框提示
         return;
     }
-    wnd->renameGuard = guard;
+    gRenameGuard = guard; // 独立于窗口，见 gRenameGuard 处说明
     const StrVec& pdfPaths = guard->GetPdfAbsPaths();
 
     gDownloadWnd = wnd;
     // 真实分享：dll 在自己线程回调，经 DownloadProgressNotifyEvent 更新界面
-    if (!DashbeamSendStart(pdfPaths, StrL(".pdf"))) { // 按需去掉 strip_suffix
-        // 启动失败：让窗口立刻显示"完成/失败"或直接关
+    if (DashbeamSendStart(pdfPaths, StrL(".pdf")) <= 0) { // 按需去掉 strip_suffix
+        // 启动失败：dll 侧无会话，但文件名已改，必须立即还原
+        // （无异步 stop，无需等回调）。
+        ReversFileName();
         wnd->ScheduleDelete();
+        return;
     }
-    // 启动已完成数轮询
-    gDlPolling = true;
-    RunAsync(MkFunc0<DownloadProgressWnd>(DlPollPeersAsync, wnd), StrL("DlPollPeersAsync"));
+    // [已停用] 完成数轮询：改用 dashbeam_send_stop_ex 的原子终值，不再需要后台线程。
+    // 回退到旧 dll 时取消下面两行注释（并恢复 DlPollPeersAsync / DlPeersMsg / DlDeliverPeers）。
+    // gDlPolling = true;
+    // RunAsync(MkFunc0<DownloadProgressWnd>(DlPollPeersAsync, wnd), StrL("DlPollPeersAsync"));
     // modeless: no RunModalWindow, the main window stays enabled
     // auto fn = MkFunc0<DownloadProgressWnd>(DlSimulateAsync, wnd);
     // RunAsync(fn, StrL("DlSimulateAsync"));
