@@ -1,24 +1,24 @@
 /* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-#include <atomic>
-
 #include "base/Base.h"
 #include "base/File.h"
 #include "base/Win.h"
 #include "base/UITask.h"
+#include "base/Pixmap.h"
 
 // #include "SumatraPDF.h" // MessageBoxWarning / Tr（如在别处，换对应头）
 #include "Translations.h"
 #include "DashbeamSend.h"
 
 #include "SumatraLog.h"
+#include <atomic>
 
 // --- dll 的 FFI 签名（与 dashbeam.h 一致）---------------------------------
 
 // 与 dashbeam.h 的 DASHBEAM_ABI_VERSION / DASHBEAM_ERR_* 保持一致。
 // 本文件不 include dashbeam.h（dll 是动态加载的），所以在此重复定义。
-#define DASHBEAM_ABI_VERSION 1
+#define DASHBEAM_ABI_VERSION 3
 #define DASHBEAM_OK 0
 #define DASHBEAM_ERR_INVALID_ARG (-1)
 #define DASHBEAM_ERR_UNKNOWN_HANDLE (-2)
@@ -32,6 +32,8 @@ typedef i32 (*Sig_send_stop_ex)(i64 handle, i64* out_completed_peers);
 typedef i64 (*Sig_completed_peers)(i64 handle);
 typedef i32 (*Sig_ffi_version)(void);
 typedef i32 (*Sig_shutdown)(void);
+typedef i32 (*Sig_ticket_qr_bgra)(const char* ticket, const char* base_url, u32 min_module_px, u32* out,
+                                  u32* out_width, u32* out_height);
 typedef const char* (*Sig_last_error)(void);
 
 static HMODULE gDashbeamDll = nullptr;
@@ -41,6 +43,7 @@ static Sig_send_stop_ex DynSendStopEx = nullptr; // 新 dll 才有；缺失时�
 static Sig_completed_peers DynCompletedPeers = nullptr;
 static Sig_ffi_version DynFfiVersion = nullptr;
 static Sig_shutdown DynShutdown = nullptr;
+static Sig_ticket_qr_bgra DynTicketQrBgra = nullptr; // ABI v2 才有；缺失时不显示二维码
 static Sig_last_error DynLastError = nullptr;
 
 // 原子：后台轮询线程（DlPollPeersAsync，回退到旧 dll 时启用）会读，
@@ -78,6 +81,7 @@ bool DashbeamEnsureLoaded(HWND hwndParent) {
     DynSendStopEx = (Sig_send_stop_ex)GetProcAddress(h, "dashbeam_send_stop_ex");
     DynFfiVersion = (Sig_ffi_version)GetProcAddress(h, "dashbeam_ffi_version");
     DynShutdown = (Sig_shutdown)GetProcAddress(h, "dashbeam_shutdown");
+    DynTicketQrBgra = (Sig_ticket_qr_bgra)GetProcAddress(h, "dashbeam_ticket_qr_bgra");
     if (!DynSendStart || !DynSendStop || !DynLastError) {
         FreeLibrary(h);
         DynSendStart = nullptr;
@@ -86,6 +90,7 @@ bool DashbeamEnsureLoaded(HWND hwndParent) {
         DynCompletedPeers = nullptr;
         DynFfiVersion = nullptr;
         DynShutdown = nullptr;
+        DynTicketQrBgra = nullptr;
         DynLastError = nullptr;
         MsgBox(hwndParent, Tr("dashbeam_ffi.dll is missing required exports"), Str(kDashbeamDllName),
                MB_OK | MB_ICONERROR);
@@ -105,13 +110,14 @@ bool DashbeamEnsureLoaded(HWND hwndParent) {
             DynCompletedPeers = nullptr;
             DynFfiVersion = nullptr;
             DynShutdown = nullptr;
+            DynTicketQrBgra = nullptr;
             DynLastError = nullptr;
             MsgBox(hwndParent, Tr("dashbeam_ffi.dll ABI version mismatch"), Str(kDashbeamDllName),
                    MB_OK | MB_ICONERROR);
             return false;
         }
-        logf("(SendMe)DashbeamEnsureLoaded: ABI v%d, stop_ex=%s\n", (int)dllAbi,
-             DynSendStopEx ? "yes" : "no");
+        logf("(SendMe)DashbeamEnsureLoaded: ABI v%d, stop_ex=%s, qr=%s\n", (int)dllAbi,
+             DynSendStopEx ? StrL("yes") : StrL("no"), DynTicketQrBgra ? StrL("yes") : StrL("no"));
     } else {
         logf("(SendMe)DashbeamEnsureLoaded: legacy dll (no dashbeam_ffi_version)\n");
     }
@@ -199,10 +205,10 @@ i64 DashbeamSendStart(const StrVec& paths, Str stripSuffix) {
         const char* err = DynLastError ? DynLastError() : nullptr;
         // 新 ABI 区分状态码：-1 参数错误 / -2 句柄无效 / -3 内部错误
         logf("(SendMe)DashbeamSendStart failed: rc=%d (%s) %s\n", (int)h,
-             h == DASHBEAM_ERR_INVALID_ARG      ? "invalid-arg"
-             : h == DASHBEAM_ERR_UNKNOWN_HANDLE ? "unknown-handle"
-             : h == DASHBEAM_ERR_INTERNAL       ? "internal"
-                                                : "unknown",
+             h == DASHBEAM_ERR_INVALID_ARG      ? StrL("invalid-arg")
+             : h == DASHBEAM_ERR_UNKNOWN_HANDLE ? StrL("unknown-handle")
+             : h == DASHBEAM_ERR_INTERNAL       ? StrL("internal")
+                                                : StrL("unknown"),
              err ? Str(err) : StrL("unknown"));
         return -1;
     }
@@ -321,4 +327,68 @@ i32 DashbeamFfiVersion() {
 // 会话已失效（收到 share-error 后 dll 侧已摘除句柄），调用方据此清理本地状态。
 void DashbeamSendForgetHandle() {
     gDashbeamHandle.store(-1);
+}
+
+// --- 二维码 ---------------------------------------------------------------
+
+Pixmap* DashbeamTicketQrPixmap(Str ticket, i32 modulePx) {
+    if (!DynTicketQrBgra || str::IsEmptyOrWhiteSpace(ticket)) {
+        return nullptr;
+    }
+    // dll 渲染的是完整接收链接（"<base>?ticket=<ticket>"），扫码后直接打开接收页。
+    // 像素为 0xAARRGGBB，与 PixmapFormat::BGRA8 内存布局一致，可直接 blit。
+    //
+    // 缓冲由调用方提供，dll 只写入不分配 —— 因此没有需要 free 的跨 ABI 内存。
+    // 边长 = (模块数 + 8) * modulePx（含 4 模块静区），由 dll 回报实际尺寸，
+    // 所以这里先给一个宽裕的上限再按回报值截断。
+    constexpr u32 kMaxSide = 4096;
+    TempStr ticketC = str::DupTemp(ticket); // dll 需要以 \0 结尾的 utf8
+    u32 side = kMaxSide;
+    // 48bpp 的整幅缓冲对 4096² 太大，先按常见规模分配，不够再放大重试。
+    static const u32 kGuess[] = {512, 1024, 2048, kMaxSide};
+    for (u32 guess : kGuess) {
+        side = guess;
+        Pixmap* px = AllocPixmap((int)side, (int)side, PixmapFormat::BGRA8, false);
+        if (!px) {
+            return nullptr;
+        }
+        u32 w = side;
+        u32 h = side;
+        // 把整个 Pixmap 像素区交给 dll（32bpp，stride == width*4）。dll 把二维码
+        // 写在左上角，并在 w/h 里回报实际边长（= (模块数+8) * modulePx）。
+        i32 rc = DynTicketQrBgra(ticketC.s, nullptr, (u32)modulePx, (u32*)px->data, &w, &h);
+        if (rc == DASHBEAM_OK) {
+            if (w == side && h == side) {
+                return px;
+            }
+            // dll 回报的实际尺寸比缓冲小：按行裁出紧凑的 Pixmap。
+            // 源缓冲每行是 side 个像素（不是 w 个），所以要按 px->stride 步进。
+            Pixmap* tight = AllocPixmap((int)w, (int)h, PixmapFormat::BGRA8, false);
+            if (!tight) {
+                FreePixmap(px);
+                return nullptr;
+            }
+            for (u32 y = 0; y < h; y++) {
+                memcpy(tight->data + (size_t)y * tight->stride, px->data + (size_t)y * px->stride,
+                       (size_t)w * 4);
+            }
+            FreePixmap(px);
+            return tight;
+        }
+        FreePixmap(px);
+        if (rc != DASHBEAM_ERR_INVALID_ARG) {
+            const char* err = DynLastError ? DynLastError() : nullptr;
+            logf("(SendMe)DashbeamTicketQrPixmap rc=%d: %s\n", (int)rc, err ? Str(err) : StrL("unknown"));
+            return nullptr;
+        }
+        // INVALID_ARG：可能是缓冲过小，继续用更大的尺寸重试。
+        const char* err = DynLastError ? DynLastError() : nullptr;
+        logf("(SendMe)DashbeamTicketQrPixmap: %s (retrying larger)\n", err ? Str(err) : StrL("unknown"));
+    }
+    return nullptr;
+}
+
+// dll 是否支持二维码渲染（ABI v2）。旧 dll 缺失该导出，调用方应隐藏二维码入口。
+bool DashbeamHasQrSupport() {
+    return DynTicketQrBgra != nullptr;
 }

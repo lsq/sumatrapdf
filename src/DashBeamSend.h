@@ -4,7 +4,7 @@
 // 动态加载 dashbeam_ffi.dll 并封装文件分享（发送）。dll 必须和
 // SumatraPDF.exe 在同一目录，否则 DashbeamEnsureLoaded 弹框并返回 false。
 //
-// ABI 版本：dashbeam.h 的 DASHBEAM_ABI_VERSION == 1。
+// ABI 版本：dashbeam.h 的 DASHBEAM_ABI_VERSION == 3。
 // 加载时会调用 dashbeam_ffi_version() 校验，不匹配则拒绝加载。
 
 // 确保 dll 已加载并解析到所有导出函数。失败时弹 MessageBox（父窗口 hwndParent）。
@@ -54,3 +54,13 @@ void DownloadProgressNotifyEvent(Str event, Str payload);
 
 // 返回当前分享会话已完成传输的对端数；无会话/句柄无效返回 -1
 i64 DashbeamSendCompletedPeers();
+
+// dll 是否支持二维码渲染（需要 ABI v2）。旧 dll 缺失该导出，调用方应隐藏二维码入口。
+bool DashbeamHasQrSupport();
+
+// 渲染 ticket 的接收链接二维码，返回 BGRA8 Pixmap（调用方用 FreePixmap 释放）。
+//
+// modulePx 是单个二维码模块的像素边长；图片边长 = (模块数 + 8) * modulePx。
+// 像素缓冲由本侧分配、dll 只写入，所以没有跨 ABI 的内存所有权问题。
+// ticket 为空、dll 不支持、或渲染失败时返回 nullptr。
+Pixmap* DashbeamTicketQrPixmap(Str ticket, i32 modulePx);

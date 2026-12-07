@@ -41,6 +41,9 @@
 #include <cmath>
 
 constexpr int kDlDlgDx = 400;
+// 二维码显示边长（逻辑像素）。按显示尺寸反推模块像素，使二维码大小不随
+// ticket 长度变化。220 留出四周静区后在 400 宽的对话框里不显挤。
+constexpr int kDlQrDisplayPx = 220;
 static const UINT_PTR kCopyDoneTimerId = 1001;
 static const UINT kCopyDoneMs = 3000;
 // Color colWinBg = MkRgb(0xED, 0xED, 0xED);
@@ -186,6 +189,25 @@ static const char* gCopyCheck = R"(
 	<path d="M2 12l5 5m5 -5l5 -5" />
 </svg>
 )";
+
+// 二维码图标（tabler qrcode）；stroke 用 currentColor 跟随主题文字色。
+static const char* gDlgQr = R"(
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000040" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-qrcode">
+	<path stroke="none" d="M0 0h24v24H0z" fill="none" />
+	<path d="M4 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+	<path d="M7 17l0 .01" />
+	<path d="M14 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+	<path d="M7 7l0 .01" />
+	<path d="M4 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+	<path d="M17 7l0 .01" />
+	<path d="M14 14l3 0" />
+	<path d="M20 14l0 .01" />
+	<path d="M14 14l0 3" />
+	<path d="M14 20l3 0" />
+	<path d="M17 17l3 0" />
+	<path d="M20 17l0 3" />
+</svg>
+)";
 // static const char* gDlStopSvg = R"(
 // <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="none"
 // stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline
@@ -219,6 +241,43 @@ struct IconButtonCtrl : VirtCtrl {
         ctx.gfx->DrawPixmap(pix, ctx.bounds);
     }
     bool HitTest(Point) override { return enabled; }
+};
+
+// 二维码：持有自己的 Pixmap（与 IconButtonCtrl 不同，QR 是一次性生成的）。
+// 像素是 dll 渲染的 BGRA8、不透明，所以直接 SRCCOPY blit 即可。
+struct QrCodeCtrl : VirtCtrl {
+    Pixmap* pix = nullptr; // 持有，SetQr / 析构时释放
+    int side = 0;          // 设备像素边长（= pix->width），不再做 DPI 换算
+
+    ~QrCodeCtrl() override {
+        SetQr(nullptr);
+    }
+
+    void SetQr(Pixmap* p) {
+        FreePixmap(pix);
+        pix = p;
+        side = p ? p->width : 0;
+    }
+
+    // 布局尺寸直接取 Pixmap 的设备像素边长：DrawPixmap 会拉伸到 ctx.bounds，
+    // 尺寸一致才能 1:1 画出不留白。
+    Size GetIdealSize() override { return {side, side}; }
+
+    void Paint(VirtPaintCtx& ctx) override {
+        if (!pix) {
+            return;
+        }
+        // VBox 给了整行宽度，二维码在其中水平居中、垂直贴顶，
+        // 画在自己的正方形里，bounds 之外不涂任何东西（也就没有多余留白）。
+        Rect b = ctx.bounds;
+        int x = b.x + (b.dx - side) / 2;
+        if (x < b.x) {
+            x = b.x;
+        }
+        int w = side < b.dx ? side : b.dx;
+        ctx.gfx->DrawPixmap(pix, Rect{x, b.y, w, side});
+    }
+    bool HitTest(Point) override { return false; } // 纯展示，不拦鼠标
 };
 
 struct ProgressBarCtrl : VirtCtrl {
@@ -332,7 +391,10 @@ struct RoundedBoxCtrl : VirtCtrl {
 static const char* kDlLinkText = "blobadv4vhjx6nlnwktynp7lmog4u5v3u4py3onpxdomfz6uhli4pojuwajdnb";
 
 struct DownloadProgressWnd : WindowBase {
-    ~DownloadProgressWnd() override = default;
+    ~DownloadProgressWnd() override {
+        // ticket 是 str::Dup 出来的裸指针视图，必须显式释放。
+        str::Free(ticket);
+    }
 
     MainWindow* win = nullptr;
     IconButtonCtrl* btnStopIcon = nullptr;
@@ -341,6 +403,9 @@ struct DownloadProgressWnd : WindowBase {
     CircleCtrl* circle = nullptr;
     Edit* linkEdit = nullptr;
     RoundedBoxCtrl* box = nullptr;
+    QrCodeCtrl* qrCtrl = nullptr;
+    IconButtonCtrl* qrBtn = nullptr;
+    Str ticket = {}; // share-ready 给的原始 ticket，生成二维码用
     VirtCloseButton* capCloseBtn = nullptr;
     HBox* captionRow = nullptr;
     VirtText* capTitle = nullptr;
@@ -363,6 +428,10 @@ struct DownloadProgressWnd : WindowBase {
     void OnStopClicked(VirtMouseEvent* ev = nullptr);
     void OnCopyTicket(VirtMouseEvent*);
     void OnCopyClicked(VirtMouseEvent*);
+    void OnQrClicked(VirtMouseEvent*);
+    void ShowQr();
+    void HideQr();
+    void ResizeToContent();
     // entry point for real download data: the source calls this per chunk.
     // Must run on the ui thread (callers from other threads post via uitask)
     void OnProgressData(const DownloadProgressData& d);
@@ -509,6 +578,80 @@ void DownloadProgressWnd::OnCopyTicket(VirtMouseEvent*) {
     CopyTextToClipboard(s);
 }
 
+// 二维码按需生成：ticket 较长（RelayAndAddresses 可能几百字节）时渲染有成本，
+// 所以只在用户点开时做一次，并缓存到关闭为止。
+void DownloadProgressWnd::ShowQr() {
+    if (!qrCtrl) {
+        return;
+    }
+    if (qrCtrl->pix) {
+        return; // 已生成，直接展开
+    }
+    if (str::IsEmptyOrWhiteSpace(ticket)) {
+        logf("(SendMe)ShowQr: no ticket yet\n");
+        return;
+    }
+    // 按固定显示边长渲染，而不是固定模块像素：ticket 越长模块越多，
+    // 固定模块像素会让二维码随 ticket 变长而变大（250 字节的 ticket 在 4px/模块
+    // 下就有 276px，几乎占满 400 宽的对话框）。
+    // 这里先渲染一次拿到模块数，再按目标边长反推模块像素重渲染。
+    int wantDevice = DpiScale(kDlQrDisplayPx);
+    Pixmap* probe = DashbeamTicketQrPixmap(ticket, 1);
+    if (!probe) {
+        logf("(SendMe)ShowQr: render failed\n");
+        return;
+    }
+    // probe 边长 = 模块数 + 8（4 模块静区 × 2），每个模块 1px。
+    int totalModules = probe->width;
+    FreePixmap(probe);
+
+    i32 modulePx = wantDevice / totalModules;
+    if (modulePx < 1) {
+        modulePx = 1; // ticket 很长时保证至少 1px/模块，可扫性优先于尺寸
+    }
+    Pixmap* px = DashbeamTicketQrPixmap(ticket, modulePx);
+    if (!px) {
+        logf("(SendMe)ShowQr: render failed\n");
+        return;
+    }
+    qrCtrl->SetQr(px);
+    ResizeToContent();
+}
+
+// 让窗口高度跟随内容变化（二维码展开/收起、文件框行数变化）。
+//
+// Relayout() 把当前客户区高度当作下限传回去，所以内容变高时窗口不会长高。
+// 这里传 0，让布局按内容算出所需高度，再由窗口自己 resize。
+void DownloadProgressWnd::ResizeToContent() {
+    if (!hwnd || !layout) {
+        return;
+    }
+    Rect rc = HwndClientRect(hwnd);
+    UpdateFileBoxHeight();
+    LayoutAndSizeToContent(layout, rc.dx, 0, hwnd);
+    DoLayout(HwndClientRect(hwnd).Size());
+    HwndInvalidate(hwnd);
+}
+
+void DownloadProgressWnd::HideQr() {
+    if (!qrCtrl || !qrCtrl->pix) {
+        return;
+    }
+    qrCtrl->SetQr(nullptr);
+    ResizeToContent();
+}
+
+void DownloadProgressWnd::OnQrClicked(VirtMouseEvent*) {
+    if (!qrCtrl) {
+        return;
+    }
+    if (qrCtrl->pix) {
+        HideQr();
+    } else {
+        ShowQr();
+    }
+}
+
 void DownloadProgressWnd::OnCopyClicked(VirtMouseEvent*) {
     bool ok = CopyTextToClipboard(linkEdit->GetTextTemp()); // 或你保存的完整 ticket
     if (!ok || !copyIcon) {
@@ -538,8 +681,13 @@ void DownloadProgressWnd::OnTimer(WindowBase::TimerEvent* ev) {
 }
 
 void DownloadProgressWnd::OnSize(WindowBase::SizeEvent* ev) {
-    // autoLayout 的 DoLayout 已经跑完，这里只需按新宽度修正框高
+    // autoLayout 的 DoLayout 已经跑完，这里只需按新宽度修正框高。
+    // UpdateFileBoxHeight 自身不再重排（调用方负责），所以这里补一次。
+    int before = fileBoxLastDy;
     UpdateFileBoxHeight();
+    if (fileBoxLastDy != before) {
+        DoLayout(HwndClientRect(hwnd).Size());
+    }
 }
 
 void DownloadProgressWnd::OnWndProc(WindowBase::WndProcEvent* ev) {
@@ -631,12 +779,10 @@ void DownloadProgressWnd::Relayout() {
     if (!hwnd || !layout) {
         return;
     }
-    // 按当前客户区宽度重新测量/排布；内容变高时窗口随之长高
-    Rect rc = HwndClientRect(hwnd);
-    UpdateFileBoxHeight();
-    LayoutAndSizeToContent(layout, rc.dx, rc.dy, hwnd);
-    DoLayout(HwndClientRect(hwnd).Size());
-    HwndInvalidate(hwnd);
+    // 高度传 0：让布局按内容算出所需高度，窗口随之长高或收缩。
+    // 传当前高度会把窗口锁在现有高度，内容变高时无法撑开
+    // （ticket 变长、文件框行数增加都受影响）。
+    ResizeToContent();
 }
 
 void DownloadProgressWnd::UpdateFileBoxHeight() {
@@ -657,7 +803,8 @@ void DownloadProgressWnd::UpdateFileBoxHeight() {
     }
     fileBoxLastDy = wantDy;
     box->minDy = wantDy;
-    DoLayout(HwndClientRect(hwnd).Size()); // 用新高度重排一次
+    // 不在这里 DoLayout：调用方（ResizeToContent / Create）会做完整的
+    // 测量 + resize + 重排，在这里先排一次只会做无用功。
 }
 
 void DownloadProgressWnd::OnGetMinMaxInfo(WindowBase::GetMinMaxInfoEvent* ev) {
@@ -915,7 +1062,23 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     // auto* hintRow = new Align(hint);
     // hintRow->HAlign = AlignCenter;
     hintBox->AddChild(hintCopy);
+    hintBox->AddChild(new Spacer(0, 0), 1); // 把二维码按钮推到右侧
+
+    // 二维码入口：旧 dll（无 dashbeam_ticket_qr_bgra）不显示，避免点了没反应。
+    if (DashbeamHasQrSupport()) {
+        qrBtn = new IconButtonCtrl();
+        qrBtn->baseSize = 24;
+        qrBtn->pix = GetCachedPixmapForSvg(Str(gDlgQr), iconSz, iconSz, colTxt, kColorTransparent);
+        qrBtn->onClick = MkMethod1<DownloadProgressWnd, VirtMouseEvent*, &DownloadProgressWnd::OnQrClicked>(this);
+        hintBox->AddChild(qrBtn);
+    }
     panelBox->AddChild(new Padding(hintBox, DpiScaledInsets(2, kToolDlgPadDx)));
+
+    // 二维码本体：默认空（GetIdealSize 0），点击后才生成并撑开。
+    // 不用 Align 包一层：Align 的 VAlign 默认贴顶，而 VBox 分给它的高度可能
+    // 大于二维码本身，上下就会留白。直接放进 VBox，尺寸与 GetIdealSize 一致。
+    qrCtrl = new QrCodeCtrl();
+    panelBox->AddChild(new Padding(qrCtrl, DpiScaledInsets(0, kToolDlgPadDx)));
 
     // "传输进度" left, percent right
     HBox* progHead = NewDlgRow();
@@ -981,11 +1144,12 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
 
     layout = vbox;
 
+    // 首次按最小宽度排布；文件框高度依赖 Edit 的实际行数，
+    // 所以紧接着再量一次并 resize（ResizeToContent 内部会做完整重排）。
     LayoutAndSizeToContent(layout, DpiScale(kDlDlgDx), 0, hwnd);
-    DoLayout(HwndClientRect(hwnd).Size());
+    ResizeToContent();
     HwndCenterDialog(hwnd, win ? win->hwndFrame : nullptr);
     // UpdateTheme();
-    UpdateFileBoxHeight();
     SetIsVisible(true);
     RefreshLabels();
     RefreshSubtitle();
@@ -1103,6 +1267,11 @@ void DownloadProgressNotifyEvent(Str event, Str payload) {
                 // gDownloadWnd->DoLayout(HwndClientRect(gDownloadWnd->hwnd).Size());
                 // HwndInvalidate(gDownloadWnd->hwnd);
                 gDownloadWnd->Relayout();
+            }
+            // 留一份原始 ticket：二维码按需渲染，linkEdit 的文本可能被用户改动。
+            if (gDownloadWnd) {
+                str::Free(gDownloadWnd->ticket);
+                gDownloadWnd->ticket = str::Dup(ticket);
             }
         } else {
             logf("(SendMe)[share-ready] %s\n", Str(p));
