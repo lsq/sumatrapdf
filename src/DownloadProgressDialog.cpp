@@ -13,6 +13,7 @@
 #include "base/UITask.h"
 #include "shared/SvgIcons.h"
 #include "base/Pixmap.h"
+#include "base/File.h"
 #include "gui/Dpi.h"
 
 #include "gui/UIModels.h"
@@ -41,8 +42,18 @@
 #include <cmath>
 
 constexpr int kDlDlgDx = 400;
+// 传输指示圆的逻辑直径，对齐桌面版 PulseAnimation 的 size={140}。
+constexpr int kDlCirclePx = 140;
+// 动画定时器：约 30fps，对齐 pulse.json 的 fr=30。
+static const UINT_PTR kAnimTimerId = 1002;
+constexpr UINT kAnimTickMs = 33;
+// 二维码显示边长（逻辑像素）。按显示尺寸反推模块像素，使二维码大小不随
+// ticket 长度变化。220 留出四周静区后在 400 宽的对话框里不显挤。
+constexpr int kDlQrDisplayPx = 220;
 static const UINT_PTR kCopyDoneTimerId = 1001;
 static const UINT kCopyDoneMs = 3000;
+// Color colWinBg = MkRgb(0xED, 0xED, 0xED);
+static const Color colWinBg = MkRgb(0xE0, 0xE0, 0xE0);
 
 // ---------------------------------------------------------------------------
 // data
@@ -69,7 +80,18 @@ struct DownloadProgressData {
 // };
 
 // ---------------------------------------------------------------------------
-// three solid concentric circles, darkest in the center, lighter outward
+// 传输指示：向外扩散的同心波纹，对齐桌面版 assets/pulse.json 的 Lottie 动画。
+//
+// 基准规格（pulse.json，30fps，1000x1000 画布）：
+//   8 个实心椭圆，每隔 1 秒错开起步；
+//   每个椭圆在 3 秒内 scale 1% -> 100%，同时 opacity 100 -> 0；
+//   缓动 ease-in-out。
+// 空闲与传输用同一套波纹，只换颜色（绿 / 灰）。
+
+// 波纹参数：取自 pulse.json 的关键帧（8 层 / 错开 30 帧 @30fps / 单层 90 帧）。
+constexpr int kRingCount = 8;
+constexpr double kRingPeriodSec = 3.0;  // 单个圆从 1% 扩到 100% 的时长
+constexpr double kRingStaggerSec = 1.0; // 相邻圆的起步间隔
 
 enum class DlCircleState {
     Idle,
@@ -77,14 +99,17 @@ enum class DlCircleState {
     Done
 };
 
+// 动画时间源。用于波纹相位，单位秒。
+// 用时间而非帧计数：定时器间隔会抖动，累加帧数会让动画忽快忽慢。
 struct CircleCtrl : VirtCtrl {
-    Color accent = kColorUnset;
+    Color accent = kColorUnset;     // 传输中：绿
+    Color accentIdle = kColorUnset; // 空闲：灰
     Color bg = kColorUnset;
     DlCircleState state = DlCircleState::Idle;
-    int phase = 0; // 动画帧计数，由 OnAnimTick 递增
+    double t = 0.0; // 动画时间（秒），由 OnAnimTick 累加
 
     Size GetIdealSize() override {
-        int d = DpiScale(64);
+        int d = DpiScale(kDlCirclePx);
         return {d, d};
     }
 
@@ -105,34 +130,45 @@ struct CircleCtrl : VirtCtrl {
     //     Rect in{r.x + (d - dIn) / 2, r.y + (d - dIn) / 2, dIn, dIn};
     //     ctx.gfx->FillEllipse(in, accent, 255);
     // }
-    // 三层由内向外变浅；Transferring 时各层半径/透明度随 phase 脉动
+    // 8 个圆从圆心向外扩散：每个在 kRingPeriodSec 内 scale 1% -> 100%，
+    // 同时 opacity 100 -> 0，相邻圆错开 kRingStaggerSec。
     void Paint(VirtPaintCtx& ctx) override {
         Rect r = ctx.bounds;
         int d = std::min(r.dx, r.dy);
+        if (d <= 0) {
+            return;
+        }
         r = {r.x + (r.dx - d) / 2, r.y + (r.dy - d) / 2, d, d};
 
         ctx.gfx->FillEllipse(r, bg); // 底色，保证 alpha 混合基准一致
 
-        if (state == DlCircleState::Idle) {
-            // 未开始：一个灰暗的小圆点
-            int dd = d / 6;
-            ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, accent, 90);
-            return;
-        }
         if (state == DlCircleState::Done) {
-            // 结束：收敛成一个实心圆
+            // 完成：收敛成一个实心圆
             int dd = d / 2;
             ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, accent);
             return;
         }
 
-        // Transferring：三层圆，半径做正弦脉动，相位互相错开 → 由内向外扩散的波纹
-        for (int i = 0; i < 3; i++) {
-            float frac = (float)(3 - i) / 3.f; // 1.0, 0.66, 0.33（内→外）
-            float wave = 0.5f + 0.5f * sinf((float)phase * 0.15f + i * 2.1f);
-            int dd = (int)(d * frac * (0.75f + 0.25f * wave));
-            u8 alpha = (u8)(110 + 120 * ((float)i / 1.f) * wave + 25); // 内层更实、随相位明暗
-            ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, accent, alpha);
+        // 空闲与传输共用同一套波纹，只换颜色（与桌面版一致）。
+        Color col = (state == DlCircleState::Transferring) ? accent : accentIdle;
+
+        for (int i = 0; i < kRingCount; i++) {
+            double local = t - (double)i * kRingStaggerSec;
+            // fmod 对负数会得到负余数，这里规整到 [0, period)。
+            local = local - floor(local / kRingPeriodSec) * kRingPeriodSec;
+            double p = local / kRingPeriodSec; // 0..1
+            // smoothstep 近似 Lottie 的 ease-in-out (i.x=0.833 / o.x=0.167)
+            double ease = p * p * (3.0 - 2.0 * p);
+
+            double scale = 0.01 + 0.99 * ease;
+            double alphaF = 255.0 * (1.0 - ease);
+            int dd = (int)(d * scale);
+            if (dd < 1 || alphaF < 1.0) {
+                continue;
+            }
+            // clamp 到 u8，避免 (u8) 截断时回绕。
+            u8 alpha = (u8)(alphaF > 255.0 ? 255.0 : alphaF);
+            ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, col, alpha);
         }
     }
 };
@@ -160,12 +196,28 @@ struct StatusDotCtrl : VirtCtrl {
 //     <rect x="3" y="3" width="10" height="10" rx="2" fill="red"/></svg>
 //     )";
 
+// 停止按钮：外圈细线圆 + 内部红色圆角方块。
+//
+// 比例参考桌面版：那里按钮是 size-10（40px）的 rounded-full + 1px border，
+// 里面是 w-4 h-4 的 lucide Square（24 画布上 18x18），实际渲染 12px，
+// 约占外圆直径的 30%。这里把两者合进一张 SVG（24 画布）：
+//   外圆 r=11.5 / stroke-width 0.75 —— 比原来更细、更大；
+//   方块 11x11、rx=2.5，约占外圆直径 48%。
+//
+// 方块尺寸受"角点不能压到圆环"约束：描边居中在 r 上，所以圆内缘半径是
+// r - strokeWidth/2 = 11.125。圆角矩形上离中心最远的点是圆角弧中点，
+// 距离 = hypot(h-rx, h-rx) + rx。16px 时该点为 10.49，间隙只剩 0.64，
+// 四角贴着圆环；11px 时为 7.36，间隙 3.76，四周留出明显空隙。
+//
+// 外圈是灰色半透明，不是黑色：主题文字色在深色主题下接近纯黑，
+// 描在按钮上比边框应有的分量重得多。#808080 + stroke-opacity 0.55
+// 在深浅两种主题下都是一层不抢眼的中性边框。
+// mupdf 支持 stroke-opacity（ext/mupdf/source/svg/svg-run.c:1260）。
+// 方块仍用红色（destructive），不透明。
 static const char* gDlStopSvg = R"(
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <!-- 外圆：灰色线条，无填充 -->
-  <circle cx="8" cy="8" r="7" fill="none" stroke="#c0c0c0" stroke-width="1.0"/>
-  <!-- 内部红色圆角矩形（保持不变） -->
-  <rect x="5" y="5" width="6" height="6" rx="1.5" fill="red"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <circle cx="12" cy="12" r="11.5" fill="none" stroke="#808080" stroke-opacity="0.55" stroke-width="0.75"/>
+  <rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="#e03131"/>
 </svg>
 )";
 
@@ -182,6 +234,25 @@ static const char* gCopyCheck = R"(
 	<path stroke="none" d="M0 0h24v24H0z" fill="none" />
 	<path d="M7 12l5 5l10 -10" />
 	<path d="M2 12l5 5m5 -5l5 -5" />
+</svg>
+)";
+
+// 二维码图标（tabler qrcode）；stroke 用 currentColor 跟随主题文字色。
+static const char* gDlgQr = R"(
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000040" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-qrcode">
+	<path stroke="none" d="M0 0h24v24H0z" fill="none" />
+	<path d="M4 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+	<path d="M7 17l0 .01" />
+	<path d="M14 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+	<path d="M7 7l0 .01" />
+	<path d="M4 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+	<path d="M17 7l0 .01" />
+	<path d="M14 14l3 0" />
+	<path d="M20 14l0 .01" />
+	<path d="M14 14l0 3" />
+	<path d="M14 20l3 0" />
+	<path d="M17 17l3 0" />
+	<path d="M20 17l0 3" />
 </svg>
 )";
 // static const char* gDlStopSvg = R"(
@@ -217,6 +288,43 @@ struct IconButtonCtrl : VirtCtrl {
         ctx.gfx->DrawPixmap(pix, ctx.bounds);
     }
     bool HitTest(Point) override { return enabled; }
+};
+
+// 二维码：持有自己的 Pixmap（与 IconButtonCtrl 不同，QR 是一次性生成的）。
+// 像素是 dll 渲染的 BGRA8、不透明，所以直接 SRCCOPY blit 即可。
+struct QrCodeCtrl : VirtCtrl {
+    Pixmap* pix = nullptr; // 持有，SetQr / 析构时释放
+    int side = 0;          // 设备像素边长（= pix->width），不再做 DPI 换算
+
+    ~QrCodeCtrl() override {
+        SetQr(nullptr);
+    }
+
+    void SetQr(Pixmap* p) {
+        FreePixmap(pix);
+        pix = p;
+        side = p ? p->width : 0;
+    }
+
+    // 布局尺寸直接取 Pixmap 的设备像素边长：DrawPixmap 会拉伸到 ctx.bounds，
+    // 尺寸一致才能 1:1 画出不留白。
+    Size GetIdealSize() override { return {side, side}; }
+
+    void Paint(VirtPaintCtx& ctx) override {
+        if (!pix) {
+            return;
+        }
+        // VBox 给了整行宽度，二维码在其中水平居中、垂直贴顶，
+        // 画在自己的正方形里，bounds 之外不涂任何东西（也就没有多余留白）。
+        Rect b = ctx.bounds;
+        int x = b.x + (b.dx - side) / 2;
+        if (x < b.x) {
+            x = b.x;
+        }
+        int w = side < b.dx ? side : b.dx;
+        ctx.gfx->DrawPixmap(pix, Rect{x, b.y, w, side});
+    }
+    bool HitTest(Point) override { return false; } // 纯展示，不拦鼠标
 };
 
 struct ProgressBarCtrl : VirtCtrl {
@@ -330,7 +438,10 @@ struct RoundedBoxCtrl : VirtCtrl {
 static const char* kDlLinkText = "blobadv4vhjx6nlnwktynp7lmog4u5v3u4py3onpxdomfz6uhli4pojuwajdnb";
 
 struct DownloadProgressWnd : WindowBase {
-    ~DownloadProgressWnd() override = default;
+    ~DownloadProgressWnd() override {
+        // ticket 是 str::Dup 出来的裸指针视图，必须显式释放。
+        str::Free(ticket);
+    }
 
     MainWindow* win = nullptr;
     IconButtonCtrl* btnStopIcon = nullptr;
@@ -339,6 +450,9 @@ struct DownloadProgressWnd : WindowBase {
     CircleCtrl* circle = nullptr;
     Edit* linkEdit = nullptr;
     RoundedBoxCtrl* box = nullptr;
+    QrCodeCtrl* qrCtrl = nullptr;
+    IconButtonCtrl* qrBtn = nullptr;
+    Str ticket = {}; // share-ready 给的原始 ticket，生成二维码用
     VirtCloseButton* capCloseBtn = nullptr;
     HBox* captionRow = nullptr;
     VirtText* capTitle = nullptr;
@@ -349,10 +463,8 @@ struct DownloadProgressWnd : WindowBase {
     VirtText* sizeLabel = nullptr;
     VirtText* etaLabel = nullptr;
 
-    TempRenameGuard* renameGuard = nullptr;
     DownloadProgressData data{}; // last value delivered by the source
-    DlCircleState circleState = DlCircleState::Idle;
-    int animPhase = 0;
+    double animLastTime = 0.0;  // 上次 OnAnimTick 的时间戳（秒）
     int fileBoxLastDy = 0; // 上次算出的高度，避免反复重排
     int connectedPeers = 0;
     int activeConns = 0;
@@ -362,6 +474,10 @@ struct DownloadProgressWnd : WindowBase {
     void OnStopClicked(VirtMouseEvent* ev = nullptr);
     void OnCopyTicket(VirtMouseEvent*);
     void OnCopyClicked(VirtMouseEvent*);
+    void OnQrClicked(VirtMouseEvent*);
+    void ShowQr();
+    void HideQr();
+    void ResizeToContent();
     // entry point for real download data: the source calls this per chunk.
     // Must run on the ui thread (callers from other threads post via uitask)
     void OnProgressData(const DownloadProgressData& d);
@@ -380,36 +496,123 @@ struct DownloadProgressWnd : WindowBase {
 
 static DownloadProgressWnd* gDownloadWnd = nullptr;
 static std::atomic<bool> gDlPolling{false}; // 轮询线程存活标志
+                                               //
+// template <typename T>
+// static void PostToDlWnd(DownloadProgressWnd* wnd, T payload, void(*fn)(DownloadProgressWnd*, const T&)) {
+//     struct Msg {
+//         DownloadProgressWnd* wnd;
+//         T payload;
+//         void (*fn)(DownloadProgressWnd*, const T&);
+//     };
+//     auto *m = new Msg{wnd, std::move(payload), fn};
+//     auto f = MkFunc0<Msg>(
+//         [](Msg* m) {
+//             if (gDownloadWnd && gDownloadWnd == m->wnd) {
+//                 m->fn(m->wnd, m->payload);
+//             }
+//             delete m;
+//         }, m
+//             );
+//     uitask::Post(f, "DlPost");
+// }
 
+// [已停用] 轮询方案：dashbeam_ffi ABI v1 新增 dashbeam_send_stop_ex(handle, int64_t*)，
+// 在同一把锁内摘除会话并读取完成数，返回的是终值，不再需要后台轮询线程。
+// 保留代码以便回退到旧 dll（无 stop_ex 导出时仍可启用本路径）。
+//
 // runs on the ui thread: 写入最新已完成数并刷新副标题
-struct DlPeersMsg {
-    DownloadProgressWnd* wnd = nullptr;
-    i64 completed = 0;
-};
+// struct DlPeersMsg {
+//     DownloadProgressWnd* wnd = nullptr;
+//     i64 completed = 0;
+// };
+//
+// static void DlDeliverPeers(DlPeersMsg* msg) {
+//     DownloadProgressWnd* wnd = msg->wnd;
+//     // 窗口已销毁/已换 → 丢弃（和 DlDeliverSample 同一套防护）
+//     if (gDownloadWnd == wnd && !wnd->stopped.load() && msg->completed >= 0) {
+//         if (wnd->connectedPeers != (int)msg->completed) {
+//             wnd->connectedPeers = (int)msg->completed; // 权威完成数覆盖显示
+//             wnd->RefreshSubtitle();
+//         }
+//     }
+//     delete msg;
+// }
 
-static void DlDeliverPeers(DlPeersMsg* msg) {
-    DownloadProgressWnd* wnd = msg->wnd;
-    // 窗口已销毁/已换 → 丢弃（和 DlDeliverSample 同一套防护）
-    if (gDownloadWnd == wnd && !wnd->stopped.load() && msg->completed >= 0) {
-        if (wnd->connectedPeers != (int)msg->completed) {
-            wnd->connectedPeers = (int)msg->completed; // 权威完成数覆盖显示
-            wnd->RefreshSubtitle();
-        }
-    }
-    delete msg;
-}
+// 重命名守卫独立于窗口存活：stop 是异步的，回调时窗口可能已销毁
+// （ClearDownloadWnd 已置空 gDownloadWnd），但文件名仍必须还原。
+static TempRenameGuard* gRenameGuard = nullptr;
 
 static void ReversFileName() {
-    if (gDownloadWnd && gDownloadWnd->renameGuard) {
-        delete gDownloadWnd->renameGuard; // ~TempRenameGuard() 在这里还原
-        gDownloadWnd->renameGuard = nullptr;
+    if (gRenameGuard) {
+        delete gRenameGuard; // ~TempRenameGuard() 在这里还原
+        gRenameGuard = nullptr;
     }
 }
 
 static void ClearDownloadWnd() {
     gDlPolling = false; // 让轮询线程在下一拍退出
-    ReversFileName();
+    // 注意：这里不能直接 ReversFileName()。dll 侧以零拷贝方式引用磁盘原文件
+    // （ImportMode::TryReference），而 stop 是异步的 —— 若此时还原文件名，
+    // 正在传输的对端会读不到文件。还原统一交给 DlOnStopDone。
     gDownloadWnd = nullptr;
+}
+
+// --- 异步停止 -------------------------------------------------------------
+//
+// 为什么必须异步：dashbeam_send_stop 会阻塞至多 ~2 秒（router shutdown 超时），
+// 在 UI 线程上调用会卡住消息泵。
+//
+// 为什么回调里才能还原文件名：dll 侧以零拷贝方式引用磁盘原文件
+// （ImportMode::TryReference），stop 完成前把 x.pdf 改回 x 会让正在传输的
+// 对端读不到文件而中断。
+static void DlOnStopDone(i32 rc, i64 peers) {
+    if (rc != 0) {
+        logf("(SendMe)DlOnStopDone: stop failed rc=%d\n", (int)rc);
+    }
+    // 此刻 stop 已完成，dll 不再访问磁盘文件，可以安全还原。
+    // gDownloadWnd 可能已被 ClearDownloadWnd 置空（窗口先一步销毁），需判空。
+    ReversFileName();
+    DownloadProgressWnd* wnd = gDownloadWnd;
+    if (!wnd) {
+        return;
+    }
+    if (peers >= 0 && wnd->connectedPeers != (int)peers) {
+        wnd->connectedPeers = (int)peers;
+    }
+    wnd->RefreshSubtitle();
+    wnd->ScheduleDelete(); // 幂等：已排程则忽略
+}
+
+// 在 UI 线程发起异步停止；完成后（UI 线程）还原文件名并销毁窗口。
+static void DlStopAndCloseAsync() {
+    DownloadProgressWnd* wnd = gDownloadWnd;
+    if (!wnd) {
+        return;
+    }
+    gDlPolling = false;
+    wnd->stopped = true; // 停掉动画/进度刷新，避免与销毁竞争
+    // 停止后波纹收敛为静态圆，定时器不再需要（窗口若随后销毁，OnDestroy 也会再 Kill 一次）。
+    if (wnd->hwnd) {
+        KillTimer(wnd->hwnd, kAnimTimerId);
+    }
+    DashbeamSendStopAsync(DlOnStopDone);
+}
+
+// “停止”按钮的回调：还原文件名，但保留窗口（不销毁）。
+static void DlOnStopKeepWnd(i32 rc, i64 peers) {
+    if (rc != 0) {
+        logf("(SendMe)DlOnStopKeepWnd: stop failed rc=%d\n", (int)rc);
+    }
+    ReversFileName(); // stop 已完成，dll 不再访问磁盘文件
+    // 窗口可能已先销毁（OnDestroy 路径），需判空。
+    DownloadProgressWnd* wnd = gDownloadWnd;
+    if (!wnd) {
+        return;
+    }
+    if (peers >= 0 && wnd->connectedPeers != (int)peers) {
+        wnd->connectedPeers = (int)peers; // 权威终值覆盖显示
+        wnd->RefreshSubtitle();           // 副标题不由 RefreshLabels() 更新
+    }
 }
 
 constexpr int kDlDlgMinDy = 340; // 最小高度，保证各区块不被压没
@@ -423,6 +626,80 @@ void DownloadProgressWnd::OnCopyTicket(VirtMouseEvent*) {
         return;
     }
     CopyTextToClipboard(s);
+}
+
+// 二维码按需生成：ticket 较长（RelayAndAddresses 可能几百字节）时渲染有成本，
+// 所以只在用户点开时做一次，并缓存到关闭为止。
+void DownloadProgressWnd::ShowQr() {
+    if (!qrCtrl) {
+        return;
+    }
+    if (qrCtrl->pix) {
+        return; // 已生成，直接展开
+    }
+    if (str::IsEmptyOrWhiteSpace(ticket)) {
+        logf("(SendMe)ShowQr: no ticket yet\n");
+        return;
+    }
+    // 按固定显示边长渲染，而不是固定模块像素：ticket 越长模块越多，
+    // 固定模块像素会让二维码随 ticket 变长而变大（250 字节的 ticket 在 4px/模块
+    // 下就有 276px，几乎占满 400 宽的对话框）。
+    // 这里先渲染一次拿到模块数，再按目标边长反推模块像素重渲染。
+    int wantDevice = DpiScale(kDlQrDisplayPx);
+    Pixmap* probe = DashbeamTicketQrPixmap(ticket, 1);
+    if (!probe) {
+        logf("(SendMe)ShowQr: render failed\n");
+        return;
+    }
+    // probe 边长 = 模块数 + 8（4 模块静区 × 2），每个模块 1px。
+    int totalModules = probe->width;
+    FreePixmap(probe);
+
+    i32 modulePx = wantDevice / totalModules;
+    if (modulePx < 1) {
+        modulePx = 1; // ticket 很长时保证至少 1px/模块，可扫性优先于尺寸
+    }
+    Pixmap* px = DashbeamTicketQrPixmap(ticket, modulePx);
+    if (!px) {
+        logf("(SendMe)ShowQr: render failed\n");
+        return;
+    }
+    qrCtrl->SetQr(px);
+    ResizeToContent();
+}
+
+// 让窗口高度跟随内容变化（二维码展开/收起、文件框行数变化）。
+//
+// Relayout() 把当前客户区高度当作下限传回去，所以内容变高时窗口不会长高。
+// 这里传 0，让布局按内容算出所需高度，再由窗口自己 resize。
+void DownloadProgressWnd::ResizeToContent() {
+    if (!hwnd || !layout) {
+        return;
+    }
+    Rect rc = HwndClientRect(hwnd);
+    UpdateFileBoxHeight();
+    LayoutAndSizeToContent(layout, rc.dx, 0, hwnd);
+    DoLayout(HwndClientRect(hwnd).Size());
+    HwndInvalidate(hwnd);
+}
+
+void DownloadProgressWnd::HideQr() {
+    if (!qrCtrl || !qrCtrl->pix) {
+        return;
+    }
+    qrCtrl->SetQr(nullptr);
+    ResizeToContent();
+}
+
+void DownloadProgressWnd::OnQrClicked(VirtMouseEvent*) {
+    if (!qrCtrl) {
+        return;
+    }
+    if (qrCtrl->pix) {
+        HideQr();
+    } else {
+        ShowQr();
+    }
 }
 
 void DownloadProgressWnd::OnCopyClicked(VirtMouseEvent*) {
@@ -440,6 +717,10 @@ void DownloadProgressWnd::OnCopyClicked(VirtMouseEvent*) {
 }
 
 void DownloadProgressWnd::OnTimer(WindowBase::TimerEvent* ev) {
+    if (ev->timerId == kAnimTimerId) {
+        OnAnimTick();
+        return;
+    }
     if (ev->timerId != kCopyDoneTimerId) {
         return;
     }
@@ -454,8 +735,13 @@ void DownloadProgressWnd::OnTimer(WindowBase::TimerEvent* ev) {
 }
 
 void DownloadProgressWnd::OnSize(WindowBase::SizeEvent* ev) {
-    // autoLayout 的 DoLayout 已经跑完，这里只需按新宽度修正框高
+    // autoLayout 的 DoLayout 已经跑完，这里只需按新宽度修正框高。
+    // UpdateFileBoxHeight 自身不再重排（调用方负责），所以这里补一次。
+    int before = fileBoxLastDy;
     UpdateFileBoxHeight();
+    if (fileBoxLastDy != before) {
+        DoLayout(HwndClientRect(hwnd).Size());
+    }
 }
 
 void DownloadProgressWnd::OnWndProc(WindowBase::WndProcEvent* ev) {
@@ -547,12 +833,10 @@ void DownloadProgressWnd::Relayout() {
     if (!hwnd || !layout) {
         return;
     }
-    // 按当前客户区宽度重新测量/排布；内容变高时窗口随之长高
-    Rect rc = HwndClientRect(hwnd);
-    UpdateFileBoxHeight();
-    LayoutAndSizeToContent(layout, rc.dx, rc.dy, hwnd);
-    DoLayout(HwndClientRect(hwnd).Size());
-    HwndInvalidate(hwnd);
+    // 高度传 0：让布局按内容算出所需高度，窗口随之长高或收缩。
+    // 传当前高度会把窗口锁在现有高度，内容变高时无法撑开
+    // （ticket 变长、文件框行数增加都受影响）。
+    ResizeToContent();
 }
 
 void DownloadProgressWnd::UpdateFileBoxHeight() {
@@ -573,7 +857,8 @@ void DownloadProgressWnd::UpdateFileBoxHeight() {
     }
     fileBoxLastDy = wantDy;
     box->minDy = wantDy;
-    DoLayout(HwndClientRect(hwnd).Size()); // 用新高度重排一次
+    // 不在这里 DoLayout：调用方（ResizeToContent / Create）会做完整的
+    // 测量 + resize + 重排，在这里先排一次只会做无用功。
 }
 
 void DownloadProgressWnd::OnGetMinMaxInfo(WindowBase::GetMinMaxInfoEvent* ev) {
@@ -586,8 +871,17 @@ void DownloadProgressWnd::OnAnimTick() {
     if (stopped.load() || !circle) {
         return;
     }
-    circle->phase = ++animPhase;
-    HwndInvalidate(hwnd); // 只重绘即可，无需 DoLayout
+    // 按实际流逝的时间推进，而不是每次 tick 加一个固定值：
+    // 定时器间隔会抖动（消息泵繁忙时更明显），固定步长会让波纹忽快忽慢。
+    double now = (double)GetTickCount64() / 1000.0;
+    double dt = now - animLastTime;
+    animLastTime = now;
+    if (dt < 0.0 || dt > 1.0) {
+        dt = (double)kAnimTickMs / 1000.0; // 首帧或长时间挂起后，用标称步长
+    }
+    circle->t += dt;
+    // 只重绘圆本身，避免每秒 30 次整窗重绘带来的闪烁与 CPU 开销。
+    circle->Invalidate();
 }
 
 void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
@@ -595,11 +889,13 @@ void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
         return;
     }
     stopped = true;
-    gDlPolling = false; // 让轮询线程在下一拍退出
-    DashbeamSendStop();
-    ReversFileName();
+    gDlPolling = false; // 让轮询线程在下一拍退出（轮询路径已停用，保留标志）
+    // 波纹已收敛成静态圆，不再需要定时器。
+    KillTimer(hwnd, kAnimTimerId);
+    // 立刻给出“已停止”反馈（UI 不等 stop）。
     if (circle) {
         circle->state = DlCircleState::Done;
+        circle->Invalidate();
     }
     btnStopIcon->enabled = false;
     if (titleLabel) {
@@ -607,16 +903,30 @@ void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
     }
     RefreshLabels();
     HwndInvalidate(hwnd);
+
+    // 异步 stop（最多 ~2s）：不能阻塞 UI 线程，也不能在 stop 完成前还原文件名
+    // （dll 零拷贝引用原文件）。回调里拿终值 + 还原文件名，窗口保留。
+    DashbeamSendStopAsync(DlOnStopKeepWnd);
 }
 
 void DownloadProgressWnd::OnProgressData(const DownloadProgressData& d) {
     if (stopped.load()) {
         return;
     }
+    if (d.total <=0) return;
     data = d;
     bool done = (d.total > 0 && d.bytes >= d.total);
     if (circle) {
-        circle->state = (d.bytes >= d.total) ? DlCircleState::Done : DlCircleState::Transferring;
+        // 状态切换后立即重绘，否则新状态要等下一次动画 tick 才显现。
+        DlCircleState next = done ? DlCircleState::Done : DlCircleState::Transferring;
+        if (circle->state != next) {
+            circle->state = next;
+            circle->Invalidate();
+        }
+        if (done) {
+            // 已收敛成静态圆，不再需要定时器。
+            KillTimer(hwnd, kAnimTimerId);
+        }
     }
     if (done && titleLabel) {
         titleLabel->SetText(Tr("完成"));
@@ -647,7 +957,7 @@ void DownloadProgressWnd::RefreshLabels() {
         i64 secs = (i64)((data.total - data.bytes) / data.speed);
         etaLabel->SetText(fmt(Tr("约 %d 秒").s, secs));
     }
-    DoLayout(HwndClientRect(hwnd).Size());
+    // DoLayout(HwndClientRect(hwnd).Size());
     HwndInvalidate(hwnd);
 }
 
@@ -658,18 +968,17 @@ void DownloadProgressWnd::RefreshSubtitle() {
     // 例：已连接 2 个 · 已完成 1 个
     TempStr s = str::FormatTemp("已连接 %d 个 · 已完成 %d 个", activeConns, connectedPeers);
     subtitleLabel->SetText(Str(s)); // 运行时变量用 Str(...)，不要 StrL
-    DoLayout(HwndClientRect(hwnd).Size());
+    // DoLayout(HwndClientRect(hwnd).Size());
     HwndInvalidate(hwnd);
 }
 
 static void OnCloseClicked(VirtMouseEvent*);
+
 bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     win = mainWin;
     Color colTxt = ThemeWindowTextColor();
     Color colBg = ThemeWindowControlBackgroundColor();
     Color colMuted = ThemeWindowTextDisabledColor();
-    // Color colWinBg = MkRgb(0xED, 0xED, 0xED);
-    Color colWinBg = MkRgb(0xE0, 0xE0, 0xE0);
     PlatformFont* fontText = DlgUiFont(kToolDlgTextFontPx);
     PlatformFont* fontMeta = DlgUiFont(kToolDlgMetaFontPx);
     SetFont(fontText);
@@ -750,8 +1059,12 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
 
     auto* btnIcon = new IconButtonCtrl();
     int iconSz = DpiScale(20);
-    // fg 传文字色，svg 里 fill="currentColor" 会跟随主题
-    btnIcon->pix = GetCachedPixmapForSvg(Str(gDlStopSvg), iconSz, iconSz, colTxt, kColorTransparent);
+    // 停止按钮比其它图标大一号：桌面版是 size-10（40px）的圆形按钮，
+    // 20px 在标题栏里既不好点，也显不出外圈细线。
+    int stopSz = DpiScale(28);
+    btnIcon->baseSize = 28;
+    // fg 传文字色，svg 里 stroke="currentColor" 会跟随主题（方块是硬编码红）
+    btnIcon->pix = GetCachedPixmapForSvg(Str(gDlStopSvg), stopSz, stopSz, colTxt, kColorTransparent);
     btnIcon->onClick = MkMethod1<DownloadProgressWnd, VirtMouseEvent*, &DownloadProgressWnd::OnStopClicked>(this);
     btnStopIcon = btnIcon; // struct 里 btnStop 换成 IconButtonCtrl* btnStopIcon
     head->AddChild(btnIcon);
@@ -762,6 +1075,8 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     // concentric circles, centered
     circle = new CircleCtrl();
     circle->accent = green;
+    // 空闲波纹用灰，对齐桌面版 PulseAnimation 的 [183,183,183]。
+    circle->accentIdle = MkRgb(0xB7, 0xB7, 0xB7);
     circle->bg = colBg;
     auto* circleRow = new Align(circle);
     circleRow->HAlign = AlignCenter;
@@ -821,14 +1136,30 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     copyIcon->onClick = MkMethod1<DownloadProgressWnd, VirtMouseEvent*, &DownloadProgressWnd::OnCopyClicked>(this);
     onTimer = MkMethod1<DownloadProgressWnd, WindowBase::TimerEvent*, &DownloadProgressWnd::OnTimer>(this);
     hintBox->AddChild(copyIcon);
+    hintBox->AddChild(new Spacer(DpiScale(6), 0)); // 点和文字之间留点间距
 
     auto* hintCopy = NewVirtText(
         {.s = Tr("将此票据发送给想要接收您文件的人"), .font = fontMeta, .textColor = colMuted, .isRtl = isRtl});
     // auto* hintRow = new Align(hint);
     // hintRow->HAlign = AlignCenter;
     hintBox->AddChild(hintCopy);
+    hintBox->AddChild(new Spacer(0, 0), 1); // 把二维码按钮推到右侧
+
+    // 二维码入口：旧 dll（无 dashbeam_ticket_qr_bgra）不显示，避免点了没反应。
+    if (DashbeamHasQrSupport()) {
+        qrBtn = new IconButtonCtrl();
+        qrBtn->baseSize = 24;
+        qrBtn->pix = GetCachedPixmapForSvg(Str(gDlgQr), iconSz, iconSz, colTxt, kColorTransparent);
+        qrBtn->onClick = MkMethod1<DownloadProgressWnd, VirtMouseEvent*, &DownloadProgressWnd::OnQrClicked>(this);
+        hintBox->AddChild(qrBtn);
+    }
     panelBox->AddChild(new Padding(hintBox, DpiScaledInsets(2, kToolDlgPadDx)));
-    head->AddChild(new Spacer(DpiScale(6), 0)); // 点和文字之间留点间距
+
+    // 二维码本体：默认空（GetIdealSize 0），点击后才生成并撑开。
+    // 不用 Align 包一层：Align 的 VAlign 默认贴顶，而 VBox 分给它的高度可能
+    // 大于二维码本身，上下就会留白。直接放进 VBox，尺寸与 GetIdealSize 一致。
+    qrCtrl = new QrCodeCtrl();
+    panelBox->AddChild(new Padding(qrCtrl, DpiScaledInsets(0, kToolDlgPadDx)));
 
     // "传输进度" left, percent right
     HBox* progHead = NewDlgRow();
@@ -894,14 +1225,25 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
 
     layout = vbox;
 
+    // 首次按最小宽度排布；文件框高度依赖 Edit 的实际行数，
+    // 所以紧接着再量一次并 resize（ResizeToContent 内部会做完整重排）。
     LayoutAndSizeToContent(layout, DpiScale(kDlDlgDx), 0, hwnd);
-    DoLayout(HwndClientRect(hwnd).Size());
+    ResizeToContent();
     HwndCenterDialog(hwnd, win ? win->hwndFrame : nullptr);
     // UpdateTheme();
-    UpdateFileBoxHeight();
     SetIsVisible(true);
     RefreshLabels();
     RefreshSubtitle();
+
+    // 启动波纹动画。约 30fps 对齐 pulse.json 的 fr=30。
+    // 用户在系统里关闭了动画效果时不启动，退化为静态圆。
+    BOOL animEnabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animEnabled, 0) && !animEnabled) {
+        animLastTime = 0.0;
+    } else {
+        animLastTime = (double)GetTickCount64() / 1000.0;
+        SetTimer(hwnd, kAnimTimerId, kAnimTickMs, nullptr);
+    }
     return true;
 }
 
@@ -951,11 +1293,12 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
 
 // 从 {"handle","ticket","hash",...} 里取 "ticket":"..." 的值；没有返回 {}
 static TempStr ExtractTicket(Str payload) {
-    int pos = str::IndexOfAfter(payload, StrL("\"ticket\":\""));
-    if (pos < 0) {
+    static const Str kKey = StrL("\"ticket\":\"");
+    int keyPos = str::IndexOf(payload, kKey);
+    if (keyPos < 0) {
         return {};
     }
-    // pos += 10; // strlen("\"ticket\":\"")，与原版 pos += 10 一致
+    int pos = keyPos + (int)len(kKey);
     int end = str::IndexOfChar(Str(payload.s + pos, payload.len - pos), '\"');
     if (end < 0) {
         return {};
@@ -971,6 +1314,11 @@ static void CleanUI(bool failed = false) {
     }
     if (gDownloadWnd->circle) {
         gDownloadWnd->circle->state = DlCircleState::Done;
+        gDownloadWnd->circle->Invalidate();
+    }
+    // 传输已结束（失败），波纹不再需要。
+    if (gDownloadWnd->hwnd) {
+        KillTimer(gDownloadWnd->hwnd, kAnimTimerId);
     }
     gDownloadWnd->data = {};
     gDownloadWnd->RefreshLabels();
@@ -978,24 +1326,27 @@ static void CleanUI(bool failed = false) {
     return;
 }
 
+// [已停用] 轮询方案：改用 dashbeam_send_stop_ex 的原子终值（见 DlPeersMsg 处说明）。
+// 保留代码以便回退到旧 dll。
+//
 // runs on a background thread via RunAsync
-static void DlPollPeersAsync(DownloadProgressWnd* wnd) {
-    while (gDlPolling.load()) {
-        if (wnd->stopped.load()) {
-            break;
-        }
-        i64 completed = DashbeamSendCompletedPeers(); // DashbeamSend.cpp 的薄封装
-        auto* msg = new DlPeersMsg{wnd, completed};
-        uitask::Post(MkFunc0<DlPeersMsg>(DlDeliverPeers, msg), nullptr);
-        ::Sleep(500); // 轮询间隔，观感/开销折中
-    }
-}
+// static void DlPollPeersAsync(DownloadProgressWnd* wnd) {
+//     while (gDlPolling.load()) {
+//         // if (wnd->stopped.load()) {
+//         //     break;
+//         // }
+//         i64 completed = DashbeamSendCompletedPeers(); // DashbeamSend.cpp 的薄封装
+//         auto* msg = new DlPeersMsg{wnd, completed};
+//         uitask::Post(MkFunc0<DlPeersMsg>(DlDeliverPeers, msg), nullptr);
+//         ::Sleep(500); // 轮询间隔，观感/开销折中
+//     }
+// }
 
 // called on the UI thread by DashbeamSend.cpp for every dll event
 void DownloadProgressNotifyEvent(Str event, Str payload) {
-    // if (!gDownloadWnd) {
-    //     return;
-    // }
+    if (!gDownloadWnd) {
+        return;
+    }
     const char* p = payload.s ? payload.s : "";
     if (str::Eq(event, StrL("share-ready"))) {
         // payload: {"handle","ticket","hash","size","entry_type"}
@@ -1014,11 +1365,19 @@ void DownloadProgressNotifyEvent(Str event, Str payload) {
                 // HwndInvalidate(gDownloadWnd->hwnd);
                 gDownloadWnd->Relayout();
             }
+            // 留一份原始 ticket：二维码按需渲染，linkEdit 的文本可能被用户改动。
+            if (gDownloadWnd) {
+                str::Free(gDownloadWnd->ticket);
+                gDownloadWnd->ticket = str::Dup(ticket);
+            }
         } else {
             logf("(SendMe)[share-ready] %s\n", Str(p));
         }
     } else if (str::Eq(event, StrL("share-error"))) {
         logf("(SendMe)[share-error] 启动分享失败: %s\n", Str(p));
+        // 新 ABI：share-error 时 dll 侧已摘除句柄，本地句柄同步失效，
+        // 否则后续 DashbeamSendStop 会拿到 DASHBEAM_ERR_UNKNOWN_HANDLE。
+        DashbeamSendForgetHandle();
     } else if (str::Eq(event, StrL("share-peer-connected"))) {
         // ++gDownloadWnd->connectedPeers;
         logf("(SendMe)[peer] 新对端连接 (累计 %d): %s\n", gDownloadWnd->connectedPeers, Str(p));
@@ -1061,30 +1420,36 @@ void DownloadProgressNotifyEvent(Str event, Str payload) {
         logf("(SendMe)[transfer] 活动连接数: %s\n", Str(p));
         gDownloadWnd->activeConns = (int)ParseInt(Str(p));
         gDownloadWnd->RefreshSubtitle();
+    } else if (str::Eq(event, StrL("completed-peer"))) {
+        // dll 在对端拉完整包时推送累计完成数；不需要定时器轮询。
+        int n = (int)ParseInt(Str(p));
+        if (gDownloadWnd->connectedPeers != n) {
+            gDownloadWnd->connectedPeers = n;
+            gDownloadWnd->RefreshSubtitle();
+        }
     }
 }
 
 static void OnCloseClicked(VirtMouseEvent*) {
-    if (gDownloadWnd) {
-        DashbeamSendStop();
-        ReversFileName();
-        gDownloadWnd->ScheduleDelete();
-    }
+    // 异步 stop：避免 UI 线程卡 ~2s；回调里还原文件名并销毁窗口。
+    DlStopAndCloseAsync();
 }
 
 static void OnClose(WindowBase::CloseEvent* /*ev*/) {
-    if (gDownloadWnd) {
-        DashbeamSendStop();
-        ReversFileName();
-        gDownloadWnd->ScheduleDelete();
-    }
+    // 异步 stop：避免 UI 线程卡 ~2s；回调里还原文件名并销毁窗口。
+    DlStopAndCloseAsync();
 }
 
 static void OnDestroy(WindowBase::DestroyEvent* /*ev*/) {
     if (gDownloadWnd) {
-        DashbeamSendStop();
-        ReversFileName();
-        gDownloadWnd->ScheduleDelete();
+        gDlPolling = false;
+        KillTimer(gDownloadWnd->hwnd, kCopyDoneTimerId);
+        KillTimer(gDownloadWnd->hwnd, kAnimTimerId);
+        // 窗口已在销毁流程中：不能阻塞，也不能在 stop 完成前还原文件名
+        // （dll 零拷贝引用原文件）。只发起异步 stop，文件还原交给
+        // ClearDownloadWnd（onBeforeDelete）之后的 DlOnStopDone。
+        gDownloadWnd->stopped = true;
+        DashbeamSendStopAsync(DlOnStopDone);
     }
 }
 
@@ -1093,10 +1458,9 @@ bool IsDownloadProgressDialogVisible() {
 }
 
 void CloseDownloadProgressDialog() {
-    ReversFileName();
-    if (gDownloadWnd) {
-        gDownloadWnd->ScheduleDelete();
-    }
+    // 同样走异步 stop：直接 ReversFileName() 会在 stop 完成前还原文件名，
+    // 中断 dll 侧的零拷贝传输。
+    DlStopAndCloseAsync();
 }
 
 static void OnDlWndProc(WindowBase::WndProcEvent* ev) {
@@ -1132,25 +1496,37 @@ void ShowDownloadProgressDialog(MainWindow* win, StrVec& paths) {
 
     StrVec fileList;
     SliceFirst(paths, fileList);
-    Str basePath = paths.At(0);
+    // paths 是已展开的文件列表（调用方 SliceFirst 过），所以 paths.At(0) 是
+    // 第一个文件而不是目录。TempRenameGuard 用它算相对路径（GetRelativeTemp
+    // 靠前缀匹配），拿文件当 basePath 会让相对路径全部算成空，接收端就丢了
+    // 目录层级。取它的父目录作为 basePath。
+    Str basePath = path::GetDirTemp(paths.At(0));
     auto* guard = new TempRenameGuard(paths, basePath);
     if (!guard->Enter()) { // 改名失败就别往下走
         delete guard;
         // 可弹框提示
         return;
     }
-    wnd->renameGuard = guard;
+    gRenameGuard = guard; // 独立于窗口，见 gRenameGuard 处说明
     const StrVec& pdfPaths = guard->GetPdfAbsPaths();
+    // 接收端看到的名字：相对 basePath 的路径，不含 .pdf。
+    // 传了它之后 strip_suffix 不再生效（dashbeam 侧 display_name 优先），
+    // 但它带目录层级，接收端能还原出 a/sub/y 这样的结构。
+    const StrVec& relPaths = guard->GetRelativePaths();
 
     gDownloadWnd = wnd;
     // 真实分享：dll 在自己线程回调，经 DownloadProgressNotifyEvent 更新界面
-    if (!DashbeamSendStart(pdfPaths, StrL(".pdf"))) { // 按需去掉 strip_suffix
-        // 启动失败：让窗口立刻显示"完成/失败"或直接关
+    if (DashbeamSendStart(pdfPaths, StrL(".pdf"), &relPaths) <= 0) {
+        // 启动失败：dll 侧无会话，但文件名已改，必须立即还原
+        // （无异步 stop，无需等回调）。
+        ReversFileName();
         wnd->ScheduleDelete();
+        return;
     }
-    // 启动已完成数轮询
-    gDlPolling = true;
-    RunAsync(MkFunc0<DownloadProgressWnd>(DlPollPeersAsync, wnd), StrL("DlPollPeersAsync"));
+    // [已停用] 完成数轮询：改用 dashbeam_send_stop_ex 的原子终值，不再需要后台线程。
+    // 回退到旧 dll 时取消下面两行注释（并恢复 DlPollPeersAsync / DlPeersMsg / DlDeliverPeers）。
+    // gDlPolling = true;
+    // RunAsync(MkFunc0<DownloadProgressWnd>(DlPollPeersAsync, wnd), StrL("DlPollPeersAsync"));
     // modeless: no RunModalWindow, the main window stays enabled
     // auto fn = MkFunc0<DownloadProgressWnd>(DlSimulateAsync, wnd);
     // RunAsync(fn, StrL("DlSimulateAsync"));

@@ -86,6 +86,11 @@ void HomePageUpdateSearchColors(MainWindow* win);
 void HomePageOnDpiChanged(MainWindow* win, int dpi);
 void HomePageDestroySearch(MainWindow* win);
 bool HomePageOnCanvasMessage(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp, LRESULT& res);
+
+// 传输列表里的沙漏动画定时器（约 30fps）。由 Canvas 的 WM_TIMER 分发。
+constexpr UINT_PTR kHomeTransferAnimTimerID = 101;
+// 推进动画一帧：只重绘传输列表，不动整窗。
+void HomePageAnimTick(MainWindow* win);
 void HomePageOnWindowActivate(MainWindow* win, bool active);
 bool HomePageOnHover(MainWindow* win, int x, int y);
 Str HomePageFilePathAtTemp(MainWindow* win, int x, int y);

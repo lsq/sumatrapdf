@@ -295,6 +295,7 @@ function sumatrapdf_files()
     "ChangeScrollbarDialog.*",
     "DownloadProgressDialog.cpp",
     "DashBeamSend.*",
+    "FileDlg.*",
     "ChangeThemeDialog.*",
     "CustomZoomDialog.*",
     "PageGridDialog.*",

@@ -5012,6 +5012,11 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
     }
 
     switch (timerId) {
+        case kHomeTransferAnimTimerID:
+            // 传输列表里的沙漏动画：只重绘该列表，不动文档。
+            HomePageAnimTick(win);
+            break;
+
         case kRepaintTimerID:
             win->delayedRepaintTimer = 0;
             KillTimer(hwnd, kRepaintTimerID);

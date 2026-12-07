@@ -178,6 +178,7 @@
 #include "ToolPipe.h"
 #include "SumatraLog.h"
 #include "DashBeamSend.h"
+#include "FileDlg.h"
 
 using Gdiplus::Graphics;
 using Gdiplus::Pen;
@@ -6922,7 +6923,8 @@ static TempWStr GetFileFilterTemp() {
             fileFilter.AppendChar('\1');
         }
     }
-    WStr fl = fileFilter.TakeWStr();
+    // BuilderT<WCHAR> renamed TakeWStr() to TakeStr().
+    WStr fl = fileFilter.TakeStr();
     wstr::TransCharsInPlace(fl, WStrL(L"\1"), WStrL(L"\0"));
     return fl;
 }
@@ -7299,6 +7301,67 @@ bool OpenFileForHomePageList(MainWindow* win) {
     return true;
 }
 
+// 与 OpenFileForHomePageList 产出完全相同的布局（[目录, 完整路径...]），
+// 但改用 IFileOpenDialog（FileDlg.h）：支持选中“文件夹”，且是 Vista+ 新式对话框。
+//
+// 与旧实现的关键对应关系：
+//   - 旧 Hook 把所选项改写成 <dir>\0<name>...\0\0，再由
+//     GetFolderFilesFromGetOpenFileName 解析成 [dir, dir\name...]；
+//   - 这里直接用 path::GetDirTemp 取第 0 项的父目录作为第 0 个元素，
+//     对文件与文件夹都成立（GetDirTemp("C:\a\b.pdf") = "C:\a"，
+//     GetDirTemp("C:\a") = "C:"，与旧 Hook 对单文件夹的处理一致）。
+//   - 展开仍用 ExpandFilesAndFolders（DirIter，跟随 junction、真递归），
+//     不使用 dll 侧的遍历。
+//
+// 选中文件夹时 basePath 是其父目录，文件夹名会成为相对路径的第一级，
+// 这正是 LocalSend 接收端需要的层级。
+bool OpenFileForHomePageListEx(MainWindow* win) {
+    if (!CanAccessDisk()) {
+        return false;
+    }
+    // don't allow opening different files in plugin mode
+    if (gPluginMode) {
+        return false;
+    }
+
+    FDR_Options opt{};
+    opt.cbSize = sizeof(opt);
+    // 不让对话框侧展开：我们要拿到用户实际选中的项（文件或文件夹），
+    // 展开统一交给 ExpandFilesAndFolders，保持与旧流程一致的 junction 行为。
+    opt.flags = FDR_FLAG_NO_EXPAND;
+
+    FDR_Result* r = nullptr;
+    HRESULT hr = FDR_PickFiles(win->hwndFrame, &opt, &r);
+    if (hr != S_OK || !r) {
+        return false; // 用户取消或失败
+    }
+
+    StrVec picked;
+    size_t n = FDR_GetCount(r);
+    for (size_t i = 0; i < n; i++) {
+        const wchar_t* p = FDR_GetPath(r, i);
+        if (p && *p) {
+            picked.Append(ToUtf8Temp(WStr(p)));
+        }
+    }
+    FDR_Free(r);
+    if (picked.IsEmpty()) {
+        return false;
+    }
+
+    // 第 0 个元素是目录，其余是完整路径 —— 与旧布局一致，
+    // 供 ExpandAllWithOutFirst / LocalSender 用作 basePath 算相对路径。
+    Str baseDir = path::GetDirTemp(picked.At(0));
+
+    win->homePageSelectedFiles.Reset();
+    win->homePageSelectedFiles.Append(baseDir);
+    // picked 里的项可能是文件也可能是文件夹，ExpandFilesAndFolders 都能处理。
+    ExpandFilesAndFolders(picked, win->homePageSelectedFiles);
+    win->RedrawAll(true);
+
+    return true;
+}
+
 static void PostUploadFinished(MainWindow* win, UploadProgress* progress) {
     auto d = new UploadProgressUIData{win, progress};
     uitask::Post(MkFunc0(OnUploadFinishedUI, d), "UploadFinished");
@@ -7332,7 +7395,8 @@ static void UploadFiles(MainWindow* win) {
         return;
     }
 
-    if (!OpenFileForHomePageList(win)) return;
+    // if (!OpenFileForHomePageList(win)) return;
+    if (!OpenFileForHomePageListEx(win)) return;
 
     StrVec files;
     ExpandAllWithOutFirst(win->homePageSelectedFiles, files);

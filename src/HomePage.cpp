@@ -1128,6 +1128,86 @@ void DrawGradientBar(Gfx* gfx, Rect rcFg, int rcBgDx, Color colStart, Color colE
     }
 }
 
+// --- 动画沙漏 ---------------------------------------------------------------
+//
+// 用 Gfx 图元画，而不是位图：Gfx 只有 DrawPixmap(pix, rect)，既不能旋转也不能
+// 调透明度，而传输中的图标必须“动起来”。这里用 FillQuads / DrawLineAA /
+// FillRect 画出沙漏，并让上层的沙流到下层。
+
+// 一个周期：上半漏空、下半填满。
+constexpr double kHourglassPeriodSec = 2.0;
+
+// 动画时间（秒）。用系统时钟而非帧计数：定时器间隔会抖动，
+// 累加帧数会让动画忽快忽慢。
+static double HomeHourglassTimeSec() {
+    static i64 startMs = GetTickCount64();
+    return (double)(GetTickCount64() - startMs) / 1000.0;
+}
+
+// p 是周期内相位 0..1；t 是动画时间（秒）。
+static void DrawHourglassAnim(Gfx* gfx, Rect r, double t, Color frameCol, Color sandCol) {
+    int d = std::min(r.dx, r.dy);
+    if (d < 8) {
+        return;
+    }
+    int x = r.x + (r.dx - d) / 2;
+    int y = r.y + (r.dy - d) / 2;
+    int cx = x + d / 2;
+
+    int capH = std::max(1, d / 10);
+    int top = y + capH + std::max(1, d / 12);
+    int bot = y + d - capH - std::max(1, d / 12);
+    int H = (bot - top) / 2; // 半高（top 到颈）
+    if (H <= 0) {
+        return;
+    }
+    int neck = top + H;
+    int halfW = d * 3 / 10;
+
+    // t 单调递增且 >= 0，取小数部分即可得到 [0,1) 的相位。
+    double p = t / kHourglassPeriodSec;
+    p = p - (double)(i64)p;
+
+    // 玻璃轮廓：上下两个汇聚到颈部的三角形 + 上下盖。
+    gfx->DrawLineAA({cx - halfW, top}, {cx, neck}, frameCol, 1.0f);
+    gfx->DrawLineAA({cx + halfW, top}, {cx, neck}, frameCol, 1.0f);
+    gfx->DrawLineAA({cx - halfW, bot}, {cx, neck}, frameCol, 1.0f);
+    gfx->DrawLineAA({cx + halfW, bot}, {cx, neck}, frameCol, 1.0f);
+    gfx->FillRect({cx - halfW - d / 10, top - capH, 2 * halfW + d / 5, capH}, frameCol);
+    gfx->FillRect({cx - halfW - d / 10, bot, 2 * halfW + d / 5, capH}, frameCol);
+
+    // 上半：剩下的沙，液面从 top 降到 neck。
+    int topLevel = top + (int)(p * H);
+    int wTop = (int)((double)halfW * (neck - topLevel) / H);
+    if (wTop > 0) {
+        Point q[] = {
+            {cx - wTop, topLevel},
+            {cx + wTop, topLevel},
+            {cx, neck},
+            {cx, neck},
+        };
+        gfx->FillQuads(q, 1, sandCol);
+    }
+
+    // 下半：已落下的沙，堆顶从 bot 升到 neck。
+    int botLevel = bot - (int)(p * H);
+    int wBot = (int)((double)halfW * (botLevel - neck) / H);
+    if (wBot > 0) {
+        Point q[] = {
+            {cx - wBot, botLevel},
+            {cx + wBot, botLevel},
+            {cx + halfW, bot},
+            {cx - halfW, bot},
+        };
+        gfx->FillQuads(q, 1, sandCol);
+    }
+
+    // 中间细流：只在真正“漏沙”（两端都还有沙）时画。
+    if (p > 0.02 && p < 0.98 && botLevel > neck + 1 && topLevel < neck - 1) {
+        gfx->FillRect({cx, neck, std::max(1, d / 20), botLevel - neck}, sandCol);
+    }
+}
+
 struct HomeTransferRowCtrl : VirtCtrl {
     FileUploadState* item = nullptr; // not owned
     const StrVec* filterWords = nullptr;
@@ -1245,22 +1325,26 @@ struct HomeTransferRowCtrl : VirtCtrl {
         int filePct = (fs->totalBytes > 0) ? (int)(fs->uploadedBytes.Load() * 100 / fs->totalBytes) : 0;
         // TempStr statusText = item->done ? str::FormatTemp("\u2713 %s", StrL("完成")) : str::FormatTemp("%d%%",
         // item->percent);
-        Pixmap* doneIcon = GetCachedPixmapForSvg(Str(gIconDone), iconDx, iconDy);
-        Pixmap* failedIcon = GetCachedPixmapForSvg(Str(gIconFailed), iconDx, iconDy);
-        Pixmap* transferIcon = GetCachedPixmapForSvg(Str(gIconHourGlass), iconDx, iconDy);
         TempStr pctStr = fs->isDone ? (fs->isFailed ? Tr("失败") : Tr("完成")) : fmt("(%d%%)", filePct);
-        Pixmap* progressIcon = fs->isDone ? (fs->isFailed ? failedIcon : doneIcon) : transferIcon;
         Rect rcPct = {col3X, r.y, pctW, rowH};
         Rect pgRct = rcPct;
-        if (progressIcon) {
+        {
             int iconY = pgRct.y + (pgRct.dy - iconDy) / 2; // 垂直居中
-            int iconX;
-            // if (isRtl) {
-            //     iconX = sizeRect.x; // RTL 下 size 在左侧，图标贴在 size 右边
-            // } else {
-            iconX = pgRct.x; // LTR 下图标在 size 文字左边
-            // }
-            ctx.gfx->DrawPixmap(progressIcon, {iconX, iconY, iconDx, iconDy});
+            int iconX = pgRct.x;                            // LTR 下图标在文字左边
+            Rect rcIcon = {iconX, iconY, iconDx, iconDy};
+            if (fs->isDone) {
+                rcIconLast = {}; // 不再动画
+                Pixmap* progressIcon = GetCachedPixmapForSvg(
+                    Str(fs->isFailed ? gIconFailed : gIconDone), iconDx, iconDy);
+                if (progressIcon) {
+                    ctx.gfx->DrawPixmap(progressIcon, rcIcon);
+                }
+            } else {
+                // 传输中：动画沙漏（静态位图无法旋转/淡出，见 DrawHourglassAnim）。
+                rcIconLast = rcIcon; // 动画定时器只失效这块
+                DrawHourglassAnim(gfx, rcIcon, HomeHourglassTimeSec(), ThemeWindowTextColor(),
+                                   MkRgb(0xE0, 0x9A, 0x3A));
+            }
             // 图标占用的宽度要从 sizeRect 里扣掉，剩余空间才给文字
             pgRct.x += iconDx + gap;
             pgRct.dx = pgRct.dx - (iconDx + gap);
@@ -1654,6 +1738,8 @@ static void HomeTransferCloseClicked(HomeTransferListCtrl* tl, VirtMouseEvent*) 
     UploadProgress* up = win->uploadProgress;
     win->uploadProgress = nullptr;
     tl->ClearRowItems();
+    // 传输列表即将收起：沙漏动画不再需要。
+    KillTimer(win->hwndCanvas, kHomeTransferAnimTimerID);
     if (up) {
         if (AtomicBoolGet(&up->finished)) {
             delete up;
@@ -1714,6 +1800,8 @@ static void OnUploadProgressUI(UploadProgressUIData* d) {
         chrome->entries->visibility = Visibility::Collapse;
         tl->visibility = Visibility::Visible;
     }
+    // 传输进行中：驱动沙漏动画。重复 SetTimer 同 id 只会重置，不会叠加。
+    SetTimer(win->hwndCanvas, kHomeTransferAnimTimerID, 33, nullptr);
     // 关键区别于 ScheduleRepaint(win, ...) 的 HwndInvalidate(hwnd)：
     // 这里只标记 transferList 自己的绝对矩形为脏区，不重绘整个画布。
     // tl->lastBounds 是 VirtCtrl::SetBounds 保存的、传入时的绝对窗口坐标
@@ -1746,8 +1834,30 @@ static void OnUploadProgressUI(UploadProgressUIData* d) {
     }
 }
 
+void HomePageAnimTick(MainWindow* win) {
+    if (!win || !win->hwndCanvas) {
+        return;
+    }
+    // 没有传输、或传输已结束：自己收掉定时器。
+    if (!win->uploadProgress || AtomicBoolGet(&win->uploadProgress->finished)) {
+        KillTimer(win->hwndCanvas, kHomeTransferAnimTimerID);
+        return;
+    }
+    HomeChromeCtrl* chrome = HomeChrome(win);
+    if (!chrome || !chrome->transferList || chrome->transferList->visibility != Visibility::Visible) {
+        return;
+    }
+    // 只失效每行的沙漏图标，而不是整个列表：列表 Paint 会重画标题、
+    // 总进度条和每一行（含 4 次 SVG 缓存查找与多次 fmt），
+    // 以 30fps 全量重绘在文件多时开销明显。
+    HomeTransferListCtrl* tl = chrome->transferList;
+    for (int i = 0; i < tl->ChildCount() - 1; i++) {
+        tl->EntryAt(i)->InvalidateIcon();
+    }
+}
+
 void OnUploadProgress(MainWindow* win, UploadProgress* p) {
-    if (p->cancelled) return;
+    if (AtomicBoolGet(&p->cancelled)) return;
     // 限流：已有一个刷新在排队时不再 Post，它会读到最新进度
     if (InterlockedExchange(&gTransferRepaintPending, 1) != 0) return;
     auto d = new UploadProgressUIData{win, p};
@@ -1767,12 +1877,15 @@ void OnUploadFinishedUI(UploadProgressUIData* d) {
         }
         if (win->uploadProgress == p && !AtomicBoolGet(&p->cancelled)) {
             AtomicBoolSet(&p->finished, true);
+            // 传输结束：沙漏不再需要动画（行内图标已切成完成/失败）。
+            KillTimer(win->hwndCanvas, kHomeTransferAnimTimerID);
             win->RedrawAll(false);
             return;
         }
         if (win->uploadProgress == p) {
             win->uploadProgress = nullptr;
         }
+        KillTimer(win->hwndCanvas, kHomeTransferAnimTimerID);
     }
     delete p;
 }
@@ -1794,6 +1907,9 @@ void HomeTransferDiscardFinished(MainWindow* win) {
 // 已完成 -> 直接释放；仍在上传 -> 标记取消，worker 停下后 OnUploadFinishedUI
 // 发现窗口已无效，会自己 delete
 void HomeTransferFreeOnWindowDestroy(MainWindow* win) {
+    if (win->hwndCanvas) {
+        KillTimer(win->hwndCanvas, kHomeTransferAnimTimerID);
+    }
     UploadProgress* up = win->uploadProgress;
     win->uploadProgress = nullptr;
     HomeChromeCtrl* chrome = HomeChrome(win);
