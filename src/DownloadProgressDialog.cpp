@@ -197,16 +197,21 @@ struct StatusDotCtrl : VirtCtrl {
 
 // 停止按钮：外圈细线圆 + 内部红色圆角方块。
 //
-// 比例对齐桌面版：那里按钮是 size-10 的 rounded-full + 1px border，里面是
-// lucide Square（24 画布上 18x18 的圆角方块），所以方块占外圆直径的 ~70%，
-// 外圈只是按钮边框。这里把两者合进一张 SVG：
+// 比例参考桌面版：那里按钮是 size-10 的 rounded-full + 1px border，里面是
+// lucide Square。这里把两者合进一张 SVG（24 画布）：
 //   外圆 r=11.5 / stroke-width 0.75 —— 比原来更细、更大；
-//   方块 16x16（占直径 ~70%），rx=2 保持圆角。
+//   方块 13x13、rx=2.5。
+//
+// 方块尺寸受"角点不能压到圆环"约束：描边居中在 r 上，所以圆内缘半径是
+// r - strokeWidth/2 = 11.125。圆角矩形上离中心最远的点是圆角弧中点，
+// 距离 = hypot(h-rx, h-rx) + rx。16px 时该点为 10.49，间隙只剩 0.64，
+// 四角看起来是贴着圆环的；13px 时为 8.16，间隙 2.97，留出了明显空隙。
+//
 // 方块仍用红色（destructive），外圈跟随主题文字色。
 static const char* gDlStopSvg = R"(
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
   <circle cx="12" cy="12" r="11.5" fill="none" stroke="currentColor" stroke-width="0.75"/>
-  <rect x="4" y="4" width="16" height="16" rx="2" fill="#e03131"/>
+  <rect x="5.5" y="5.5" width="13" height="13" rx="2.5" fill="#e03131"/>
 </svg>
 )";
 
