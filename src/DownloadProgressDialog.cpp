@@ -195,12 +195,18 @@ struct StatusDotCtrl : VirtCtrl {
 //     <rect x="3" y="3" width="10" height="10" rx="2" fill="red"/></svg>
 //     )";
 
+// 停止按钮：外圈细线圆 + 内部红色圆角方块。
+//
+// 比例对齐桌面版：那里按钮是 size-10 的 rounded-full + 1px border，里面是
+// lucide Square（24 画布上 18x18 的圆角方块），所以方块占外圆直径的 ~70%，
+// 外圈只是按钮边框。这里把两者合进一张 SVG：
+//   外圆 r=11.5 / stroke-width 0.75 —— 比原来更细、更大；
+//   方块 16x16（占直径 ~70%），rx=2 保持圆角。
+// 方块仍用红色（destructive），外圈跟随主题文字色。
 static const char* gDlStopSvg = R"(
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <!-- 外圆：灰色线条，无填充 -->
-  <circle cx="8" cy="8" r="7" fill="none" stroke="#c0c0c0" stroke-width="1.0"/>
-  <!-- 内部红色圆角矩形（保持不变） -->
-  <rect x="5" y="5" width="6" height="6" rx="1.5" fill="red"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <circle cx="12" cy="12" r="11.5" fill="none" stroke="currentColor" stroke-width="0.75"/>
+  <rect x="4" y="4" width="16" height="16" rx="2" fill="#e03131"/>
 </svg>
 )";
 
@@ -1042,8 +1048,12 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
 
     auto* btnIcon = new IconButtonCtrl();
     int iconSz = DpiScale(20);
-    // fg 传文字色，svg 里 fill="currentColor" 会跟随主题
-    btnIcon->pix = GetCachedPixmapForSvg(Str(gDlStopSvg), iconSz, iconSz, colTxt, kColorTransparent);
+    // 停止按钮比其它图标大一号：桌面版是 size-10（40px）的圆形按钮，
+    // 20px 在标题栏里既不好点，也显不出外圈细线。
+    int stopSz = DpiScale(28);
+    btnIcon->baseSize = 28;
+    // fg 传文字色，svg 里 stroke="currentColor" 会跟随主题（方块是硬编码红）
+    btnIcon->pix = GetCachedPixmapForSvg(Str(gDlStopSvg), stopSz, stopSz, colTxt, kColorTransparent);
     btnIcon->onClick = MkMethod1<DownloadProgressWnd, VirtMouseEvent*, &DownloadProgressWnd::OnStopClicked>(this);
     btnStopIcon = btnIcon; // struct 里 btnStop 换成 IconButtonCtrl* btnStopIcon
     head->AddChild(btnIcon);
