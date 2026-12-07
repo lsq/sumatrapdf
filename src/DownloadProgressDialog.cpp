@@ -207,10 +207,14 @@ struct StatusDotCtrl : VirtCtrl {
 // 距离 = hypot(h-rx, h-rx) + rx。16px 时该点为 10.49，间隙只剩 0.64，
 // 四角看起来是贴着圆环的；13px 时为 8.16，间隙 2.97，留出了明显空隙。
 //
-// 方块仍用红色（destructive），外圈跟随主题文字色。
+// 外圈是灰色半透明，不是黑色：主题文字色在深色主题下接近纯黑，
+// 描在按钮上比边框应有的分量重得多。#808080 + stroke-opacity 0.55
+// 在深浅两种主题下都是一层不抢眼的中性边框。
+// mupdf 支持 stroke-opacity（ext/mupdf/source/svg/svg-run.c:1260）。
+// 方块仍用红色（destructive），不透明。
 static const char* gDlStopSvg = R"(
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <circle cx="12" cy="12" r="11.5" fill="none" stroke="currentColor" stroke-width="0.75"/>
+  <circle cx="12" cy="12" r="11.5" fill="none" stroke="#808080" stroke-opacity="0.55" stroke-width="0.75"/>
   <rect x="5.5" y="5.5" width="13" height="13" rx="2.5" fill="#e03131"/>
 </svg>
 )";
