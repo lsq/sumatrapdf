@@ -13,6 +13,7 @@
 #include "base/UITask.h"
 #include "shared/SvgIcons.h"
 #include "base/Pixmap.h"
+#include "base/File.h"
 #include "gui/Dpi.h"
 
 #include "gui/UIModels.h"
@@ -1487,7 +1488,11 @@ void ShowDownloadProgressDialog(MainWindow* win, StrVec& paths) {
 
     StrVec fileList;
     SliceFirst(paths, fileList);
-    Str basePath = paths.At(0);
+    // paths 是已展开的文件列表（调用方 SliceFirst 过），所以 paths.At(0) 是
+    // 第一个文件而不是目录。TempRenameGuard 用它算相对路径（GetRelativeTemp
+    // 靠前缀匹配），拿文件当 basePath 会让相对路径全部算成空，接收端就丢了
+    // 目录层级。取它的父目录作为 basePath。
+    Str basePath = path::GetDirTemp(paths.At(0));
     auto* guard = new TempRenameGuard(paths, basePath);
     if (!guard->Enter()) { // 改名失败就别往下走
         delete guard;
@@ -1496,10 +1501,14 @@ void ShowDownloadProgressDialog(MainWindow* win, StrVec& paths) {
     }
     gRenameGuard = guard; // 独立于窗口，见 gRenameGuard 处说明
     const StrVec& pdfPaths = guard->GetPdfAbsPaths();
+    // 接收端看到的名字：相对 basePath 的路径，不含 .pdf。
+    // 传了它之后 strip_suffix 不再生效（dashbeam 侧 display_name 优先），
+    // 但它带目录层级，接收端能还原出 a/sub/y 这样的结构。
+    const StrVec& relPaths = guard->GetRelativePaths();
 
     gDownloadWnd = wnd;
     // 真实分享：dll 在自己线程回调，经 DownloadProgressNotifyEvent 更新界面
-    if (DashbeamSendStart(pdfPaths, StrL(".pdf")) <= 0) { // 按需去掉 strip_suffix
+    if (DashbeamSendStart(pdfPaths, StrL(".pdf"), &relPaths) <= 0) {
         // 启动失败：dll 侧无会话，但文件名已改，必须立即还原
         // （无异步 stop，无需等回调）。
         ReversFileName();

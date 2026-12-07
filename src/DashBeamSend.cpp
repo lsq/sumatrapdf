@@ -174,7 +174,14 @@ static TempStr JsonEscape(Str s) {
 
 // --- 开始 / 停止 -----------------------------------------------------------
 
-i64 DashbeamSendStart(const StrVec& paths, Str stripSuffix) {
+// displayNames 可为空（nullptr / 空 StrVec）：此时接收端看到的名字由
+// strip_suffix 从磁盘文件名剥出来。
+//
+// displayNames 非空时，display_names[i] 是 paths[i] 在接收端显示的名字，
+// 可以带目录层级（如 "a/sub/y"），接收端会按层级还原目录结构。
+// 注意：传了 display_names 后 strip_suffix 不再生效 —— dashbeam 侧
+// display_name 优先，不会再剥后缀，所以 displayNames 必须已经是不含后缀的。
+i64 DashbeamSendStart(const StrVec& paths, Str stripSuffix, const StrVec* displayNames) {
     if (!DynSendStart) {
         return -1;
     }
@@ -189,13 +196,32 @@ i64 DashbeamSendStart(const StrVec& paths, Str stripSuffix) {
         logf("(SendMe)正在提取文件：%s\n", paths.At(i));
     }
 
-    // options：公共 relay + RelayAndAddresses ticket + 可选 strip_suffix
+    // options：公共 relay + RelayAndAddresses ticket + 可选 strip_suffix / display_names
     str::Builder ob(GetTempArena());
     ob.Append(StrL("{\"ticket_type\":\"RelayAndAddresses\""));
     if (len(stripSuffix) > 0) {
         ob.Append(StrL(",\"strip_suffix\":\""));
         ob.Append(JsonEscape(stripSuffix));
         ob.Append(StrL("\""));
+    }
+    // 与 paths 平行；数组可以短于 paths，缺失项回退到 strip_suffix / 磁盘文件名。
+    if (displayNames && len(*displayNames) > 0) {
+        ob.Append(StrL(",\"display_names\":["));
+        int dn = len(*displayNames);
+        for (int i = 0; i < dn; i++) {
+            if (i > 0) {
+                ob.AppendChar(',');
+            }
+            Str dnStr = displayNames->At(i);
+            if (str::IsEmptyOrWhiteSpace(dnStr)) {
+                ob.Append(StrL("null"));
+            } else {
+                ob.AppendChar('"');
+                ob.Append(JsonEscape(dnStr));
+                ob.AppendChar('"');
+            }
+        }
+        ob.AppendChar(']');
     }
     ob.Append(StrL("}"));
     TempStr opts = ToStrTemp(ob);

@@ -13,7 +13,12 @@ bool DashbeamEnsureLoaded(HWND hwndParent);
 // 开始分享 paths（UTF-8 路径）。stripSuffix 可为空。
 // 返回 >0 的句柄，失败返回 -1（错误已记录到日志）。
 // 进度/生命周期通过 DownloadProgressNotifyEvent(event,payload) 回到 UI 线程。
-i64 DashbeamSendStart(const StrVec& paths, Str stripSuffix);
+//
+// displayNames 可为 nullptr。给定时 display_names[i] 是 paths[i] 在接收端
+// 显示的名字，可带目录层级（如 "a/sub/y"），接收端按层级还原目录结构。
+// 传了 displayNames 后 stripSuffix 不再生效（dashbeam 侧 display_name 优先），
+// 所以 displayNames 必须已经是不含后缀的名字。
+i64 DashbeamSendStart(const StrVec& paths, Str stripSuffix, const StrVec* displayNames = nullptr);
 
 // 停止当前分享会话（幂等，可重复调用）。返回 DASHBEAM_OK / DASHBEAM_ERR_*。
 //
