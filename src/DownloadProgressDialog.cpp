@@ -41,6 +41,11 @@
 #include <cmath>
 
 constexpr int kDlDlgDx = 400;
+// 传输指示圆的逻辑直径，对齐桌面版 PulseAnimation 的 size={140}。
+constexpr int kDlCirclePx = 140;
+// 动画定时器：约 30fps，对齐 pulse.json 的 fr=30。
+static const UINT_PTR kAnimTimerId = 1002;
+constexpr UINT kAnimTickMs = 33;
 // 二维码显示边长（逻辑像素）。按显示尺寸反推模块像素，使二维码大小不随
 // ticket 长度变化。220 留出四周静区后在 400 宽的对话框里不显挤。
 constexpr int kDlQrDisplayPx = 220;
@@ -74,7 +79,18 @@ struct DownloadProgressData {
 // };
 
 // ---------------------------------------------------------------------------
-// three solid concentric circles, darkest in the center, lighter outward
+// 传输指示：向外扩散的同心波纹，对齐桌面版 assets/pulse.json 的 Lottie 动画。
+//
+// 基准规格（pulse.json，30fps，1000x1000 画布）：
+//   8 个实心椭圆，每隔 1 秒错开起步；
+//   每个椭圆在 3 秒内 scale 1% -> 100%，同时 opacity 100 -> 0；
+//   缓动 ease-in-out。
+// 空闲与传输用同一套波纹，只换颜色（绿 / 灰）。
+
+// 波纹参数：取自 pulse.json 的关键帧（8 层 / 错开 30 帧 @30fps / 单层 90 帧）。
+constexpr int kRingCount = 8;
+constexpr double kRingPeriodSec = 3.0;  // 单个圆从 1% 扩到 100% 的时长
+constexpr double kRingStaggerSec = 1.0; // 相邻圆的起步间隔
 
 enum class DlCircleState {
     Idle,
@@ -82,14 +98,17 @@ enum class DlCircleState {
     Done
 };
 
+// 动画时间源。用于波纹相位，单位秒。
+// 用时间而非帧计数：定时器间隔会抖动，累加帧数会让动画忽快忽慢。
 struct CircleCtrl : VirtCtrl {
-    Color accent = kColorUnset;
+    Color accent = kColorUnset;     // 传输中：绿
+    Color accentIdle = kColorUnset; // 空闲：灰
     Color bg = kColorUnset;
     DlCircleState state = DlCircleState::Idle;
-    int phase = 0; // 动画帧计数，由 OnAnimTick 递增
+    double t = 0.0; // 动画时间（秒），由 OnAnimTick 累加
 
     Size GetIdealSize() override {
-        int d = DpiScale(64);
+        int d = DpiScale(kDlCirclePx);
         return {d, d};
     }
 
@@ -110,34 +129,45 @@ struct CircleCtrl : VirtCtrl {
     //     Rect in{r.x + (d - dIn) / 2, r.y + (d - dIn) / 2, dIn, dIn};
     //     ctx.gfx->FillEllipse(in, accent, 255);
     // }
-    // 三层由内向外变浅；Transferring 时各层半径/透明度随 phase 脉动
+    // 8 个圆从圆心向外扩散：每个在 kRingPeriodSec 内 scale 1% -> 100%，
+    // 同时 opacity 100 -> 0，相邻圆错开 kRingStaggerSec。
     void Paint(VirtPaintCtx& ctx) override {
         Rect r = ctx.bounds;
         int d = std::min(r.dx, r.dy);
+        if (d <= 0) {
+            return;
+        }
         r = {r.x + (r.dx - d) / 2, r.y + (r.dy - d) / 2, d, d};
 
         ctx.gfx->FillEllipse(r, bg); // 底色，保证 alpha 混合基准一致
 
-        if (state == DlCircleState::Idle) {
-            // 未开始：一个灰暗的小圆点
-            int dd = d / 6;
-            ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, accent, 90);
-            return;
-        }
         if (state == DlCircleState::Done) {
-            // 结束：收敛成一个实心圆
+            // 完成：收敛成一个实心圆
             int dd = d / 2;
             ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, accent);
             return;
         }
 
-        // Transferring：三层圆，半径做正弦脉动，相位互相错开 → 由内向外扩散的波纹
-        for (int i = 0; i < 3; i++) {
-            float frac = (float)(3 - i) / 3.f; // 1.0, 0.66, 0.33（内→外）
-            float wave = 0.5f + 0.5f * sinf((float)phase * 0.15f + i * 2.1f);
-            int dd = (int)(d * frac * (0.75f + 0.25f * wave));
-            u8 alpha = (u8)(110 + 120 * ((float)i / 1.f) * wave + 25); // 内层更实、随相位明暗
-            ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, accent, alpha);
+        // 空闲与传输共用同一套波纹，只换颜色（与桌面版一致）。
+        Color col = (state == DlCircleState::Transferring) ? accent : accentIdle;
+
+        for (int i = 0; i < kRingCount; i++) {
+            double local = t - (double)i * kRingStaggerSec;
+            // fmod 对负数会得到负余数，这里规整到 [0, period)。
+            local = local - floor(local / kRingPeriodSec) * kRingPeriodSec;
+            double p = local / kRingPeriodSec; // 0..1
+            // smoothstep 近似 Lottie 的 ease-in-out (i.x=0.833 / o.x=0.167)
+            double ease = p * p * (3.0 - 2.0 * p);
+
+            double scale = 0.01 + 0.99 * ease;
+            double alphaF = 255.0 * (1.0 - ease);
+            int dd = (int)(d * scale);
+            if (dd < 1 || alphaF < 1.0) {
+                continue;
+            }
+            // clamp 到 u8，避免 (u8) 截断时回绕。
+            u8 alpha = (u8)(alphaF > 255.0 ? 255.0 : alphaF);
+            ctx.gfx->FillEllipse({r.x + (d - dd) / 2, r.y + (d - dd) / 2, dd, dd}, col, alpha);
         }
     }
 };
@@ -417,8 +447,7 @@ struct DownloadProgressWnd : WindowBase {
     VirtText* etaLabel = nullptr;
 
     DownloadProgressData data{}; // last value delivered by the source
-    DlCircleState circleState = DlCircleState::Idle;
-    int animPhase = 0;
+    double animLastTime = 0.0;   // 上次 OnAnimTick 的时间戳（秒）
     int fileBoxLastDy = 0; // 上次算出的高度，避免反复重排
     int connectedPeers = 0;
     int activeConns = 0;
@@ -545,6 +574,10 @@ static void DlStopAndCloseAsync() {
     }
     gDlPolling = false;
     wnd->stopped = true; // 停掉动画/进度刷新，避免与销毁竞争
+    // 停止后波纹收敛为静态圆，定时器不再需要（窗口若随后销毁，OnDestroy 也会再 Kill 一次）。
+    if (wnd->hwnd) {
+        KillTimer(wnd->hwnd, kAnimTimerId);
+    }
     DashbeamSendStopAsync(DlOnStopDone);
 }
 
@@ -667,6 +700,10 @@ void DownloadProgressWnd::OnCopyClicked(VirtMouseEvent*) {
 }
 
 void DownloadProgressWnd::OnTimer(WindowBase::TimerEvent* ev) {
+    if (ev->timerId == kAnimTimerId) {
+        OnAnimTick();
+        return;
+    }
     if (ev->timerId != kCopyDoneTimerId) {
         return;
     }
@@ -817,8 +854,17 @@ void DownloadProgressWnd::OnAnimTick() {
     if (stopped.load() || !circle) {
         return;
     }
-    circle->phase = ++animPhase;
-    HwndInvalidate(hwnd); // 只重绘即可，无需 DoLayout
+    // 按实际流逝的时间推进，而不是每次 tick 加一个固定值：
+    // 定时器间隔会抖动（消息泵繁忙时更明显），固定步长会让波纹忽快忽慢。
+    double now = (double)GetTickCount64() / 1000.0;
+    double dt = now - animLastTime;
+    animLastTime = now;
+    if (dt < 0.0 || dt > 1.0) {
+        dt = (double)kAnimTickMs / 1000.0; // 首帧或长时间挂起后，用标称步长
+    }
+    circle->t += dt;
+    // 只重绘圆本身，避免每秒 30 次整窗重绘带来的闪烁与 CPU 开销。
+    circle->Invalidate();
 }
 
 void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
@@ -827,9 +873,12 @@ void DownloadProgressWnd::OnStopClicked(VirtMouseEvent*) {
     }
     stopped = true;
     gDlPolling = false; // 让轮询线程在下一拍退出（轮询路径已停用，保留标志）
+    // 波纹已收敛成静态圆，不再需要定时器。
+    KillTimer(hwnd, kAnimTimerId);
     // 立刻给出“已停止”反馈（UI 不等 stop）。
     if (circle) {
         circle->state = DlCircleState::Done;
+        circle->Invalidate();
     }
     btnStopIcon->enabled = false;
     if (titleLabel) {
@@ -851,7 +900,16 @@ void DownloadProgressWnd::OnProgressData(const DownloadProgressData& d) {
     data = d;
     bool done = (d.total > 0 && d.bytes >= d.total);
     if (circle) {
-        circle->state = (d.bytes >= d.total) ? DlCircleState::Done : DlCircleState::Transferring;
+        // 状态切换后立即重绘，否则新状态要等下一次动画 tick 才显现。
+        DlCircleState next = done ? DlCircleState::Done : DlCircleState::Transferring;
+        if (circle->state != next) {
+            circle->state = next;
+            circle->Invalidate();
+        }
+        if (done) {
+            // 已收敛成静态圆，不再需要定时器。
+            KillTimer(hwnd, kAnimTimerId);
+        }
     }
     if (done && titleLabel) {
         titleLabel->SetText(Tr("完成"));
@@ -996,6 +1054,8 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     // concentric circles, centered
     circle = new CircleCtrl();
     circle->accent = green;
+    // 空闲波纹用灰，对齐桌面版 PulseAnimation 的 [183,183,183]。
+    circle->accentIdle = MkRgb(0xB7, 0xB7, 0xB7);
     circle->bg = colBg;
     auto* circleRow = new Align(circle);
     circleRow->HAlign = AlignCenter;
@@ -1153,6 +1213,16 @@ bool DownloadProgressWnd::Create(MainWindow* mainWin) {
     SetIsVisible(true);
     RefreshLabels();
     RefreshSubtitle();
+
+    // 启动波纹动画。约 30fps 对齐 pulse.json 的 fr=30。
+    // 用户在系统里关闭了动画效果时不启动，退化为静态圆。
+    BOOL animEnabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animEnabled, 0) && !animEnabled) {
+        animLastTime = 0.0;
+    } else {
+        animLastTime = (double)GetTickCount64() / 1000.0;
+        SetTimer(hwnd, kAnimTimerId, kAnimTickMs, nullptr);
+    }
     return true;
 }
 
@@ -1222,6 +1292,11 @@ static void CleanUI(bool failed = false) {
     }
     if (gDownloadWnd->circle) {
         gDownloadWnd->circle->state = DlCircleState::Done;
+        gDownloadWnd->circle->Invalidate();
+    }
+    // 传输已结束（失败），波纹不再需要。
+    if (gDownloadWnd->hwnd) {
+        KillTimer(gDownloadWnd->hwnd, kAnimTimerId);
     }
     gDownloadWnd->data = {};
     gDownloadWnd->RefreshLabels();
@@ -1340,6 +1415,7 @@ static void OnDestroy(WindowBase::DestroyEvent* /*ev*/) {
     if (gDownloadWnd) {
         gDlPolling = false;
         KillTimer(gDownloadWnd->hwnd, kCopyDoneTimerId);
+        KillTimer(gDownloadWnd->hwnd, kAnimTimerId);
         // 窗口已在销毁流程中：不能阻塞，也不能在 stop 完成前还原文件名
         // （dll 零拷贝引用原文件）。只发起异步 stop，文件还原交给
         // ClearDownloadWnd（onBeforeDelete）之后的 DlOnStopDone。
